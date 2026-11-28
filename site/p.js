@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('2bd67a455f835e7a8c03c13451902bcf844b032b346cd540c6b13297d6d22e64'));
+}('deaf54f2d5fc76d251fd79bf88a68327498e0265db17c6a39abf897701d59ed9'));
 
 (function () {
     'use strict';
@@ -1345,7 +1345,8 @@
         var title = cardTitle(movie), original = movie.original_title || movie.original_name || '';
         var year = String(movie.release_date || movie.first_air_date || '').slice(0, 4);
         var query = title, alive = true, last;
-        var pref = lampa.Storage.get('open4k_default_source', 'cdnvideohub');
+        var savedSource = lampa.Storage.get('open4k_default_source', '');
+        var pref = savedSource || 'cdnvideohub';
         var sources = names;
         var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo'];
         if (!isSeries(movie) || archiveSample(movie)) order.push('archive');
@@ -1422,8 +1423,10 @@
                 return {title:sources[key],subtitle:qualityStatus(key),key:key,selected:key === source,
                     onDraw:function (item) { sourceLabels[key] = item.find('.selectbox-item__subtitle'); refreshSourceLabel(key); }};
             }), function (row) {
+                manual = true;
+                preferred = row.key;
                 if (sourceReady(row.key)) { displaySource(row.key); return; }
-                preferred = row.key; source = row.key; displayed = false; manual = true;
+                source = row.key; displayed = false;
                 ++seasonRevision; seasonButton.hide();
                 sourceButton.text('Источник · '+sources[row.key]);
                 showLoading();
@@ -1613,7 +1616,7 @@
             });
         }
         var verified = Object.create(null), checked = Object.create(null), queue = [], workers = 0;
-        var preferred = source, displayed = false, manual = false;
+        var preferred = source, displayed = false, manual = order.indexOf(savedSource) >= 0;
         function showLoading() {
             list.empty();
             tag(list,'o4-film-loading','Проверяем доступность видео…').attr('role','status');
@@ -1624,7 +1627,7 @@
         }
         function displaySource(key) {
             source = key;
-            displayed = true; manual = false;
+            displayed = true;
             ++seasonRevision; seasons = []; seasonButton.hide();
             sourceButton.text('Источник · ' + withQuality(sources[key],verified[key].quality()));
             queryButton.text('Поиск · ' + query);
@@ -1705,9 +1708,13 @@
             if (!alive) return;
             while (workers < 4 && queue.length) startCheck(queue.shift());
             if (!displayed) {
-                var preferredPending = !checked[preferred] || verified[preferred] && !sourceReady(preferred);
-                var key = sourceReady(preferred) ? preferred : (!manual || !preferredPending) && order.find(sourceReady);
+                var key = sourceReady(preferred) ? preferred : !manual && order.find(sourceReady);
                 if (key) displaySource(key);
+                else if (manual && checked[preferred] && !verified[preferred]) {
+                    displayed = true;
+                    sourceButton.text('Источник · '+sources[preferred]);
+                    draw([],sources[preferred]+' не вернул доступное видео. Откройте меню источников, чтобы повторить проверку или выбрать другой источник.');
+                }
             }
             if (!displayed && !workers && !queue.length && !Object.keys(verified).some(function (key) { return verified[key].more; })) {
                 sourceButton.text('Источник');
