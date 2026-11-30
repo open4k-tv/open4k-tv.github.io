@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('2a7733380b7b393254cb4d2dbd9349f41d1895ef68f7ea4e8635ca77abef054b'));
+}('3314a33320bd18e62e93b2eab4c690b9e656286fe252e577118b8d9e78425c8d'));
 
 (function () {
     'use strict';
@@ -117,7 +117,7 @@
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>';
     var names = {collaps:'Collaps',lordfilm:'LordFilm',hdvb:'HDVB',hdhub:'4KHDHub',cdnvideohub:'VideoHUB',veoveo:'VeoVeo',
-        archive:'Internet Archive (тест)',z01:'Z01'};
+        embedheaven:'EmbedHeaven',archive:'Internet Archive (тест)',z01:'Z01'};
 
     var vixCatalog, vixLoadedAt = 0, vixWaiting = [];
 
@@ -413,6 +413,10 @@
             if (player.playlist) player.playlist(playlist);
             return video;
         }});
+    }
+    function playRow(row,rows) {
+        if (row.episode == null || row.embedded) row.action();
+        else playSeason(rows.filter(function (candidate) { return candidate.season === row.season; }),row);
     }
     function collapsPlayback(title, media, url, quality,movie,season,episode,transition) {
         var video = { title: title, url: url, launch_player: 'lampa' };
@@ -1718,8 +1722,64 @@
             }] : []
         };
     }
+    function openEmbeddedVideo(url,title) {
+        var iframe = document.createElement('iframe');
+        iframe.title = title;
+        iframe.style.cssText = 'display:block;width:100%;height:min(68vh,52vw);border:0;background:#000';
+        iframe.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation');
+        iframe.setAttribute('allow','autoplay; fullscreen; picture-in-picture; encrypted-media');
+        iframe.setAttribute('allowfullscreen','');
+        iframe.src = url;
+        var modal = lampa.Modal;
+        function close() {
+            modal.close();
+            lampa.Controller.toggle('content');
+        }
+        modal.open({title:title,html:window.$(iframe),size:'large',align:'center',
+            buttons_position:'outside',buttons:[{name:'Закрыть',onSelect:close}],onBack:close});
+    }
+    function embedHeavenSource(movie,current,done) {
+        var id = String(movie.tmdb_id || ((!movie.source || movie.source === 'tmdb') && movie.id) || '');
+        if (!/^[1-9]\d{0,9}$/.test(id) || !lampa.Modal || !window.$) { done(null); return; }
+        var host = 'https://player.embedheaven.st';
+        var series = isSeries(movie), path = (series ? '/tv/' : '/movie/')+id;
+        var title = cardTitle(movie).replace(/[<>]/g,'');
+        function row(season,episode) {
+            var caption = episode == null ? '' : ' · S'+season+' E'+episode;
+            var url = host+path+(caption ? '/'+season+'/'+episode : '')+'?autoplay=1&overlay=0&autoSubs=0';
+            return {id:url,season:season,episode:episode,embedded:true,subtitle:names.embedheaven,
+                title:episode == null ? 'Воспроизвести' : 'Серия '+episode,
+                action:function () { if (current()) openEmbeddedVideo(url,title+caption); }};
+        }
+        function show(rows) {
+            if (current()) done(rows.length ? {rows:rows,checkOnSelection:true,quality:function () { return 0; }} : null);
+        }
+        if (series) {
+            readResponse(host+'/api/v1'+path+'/seasons',8000,function (response) {
+                var data = JSON.parse(response.responseText);
+                return String(data.tmdb_id) === id && Array.isArray(data.seasons) ? data.seasons : [];
+            },function (seasons) {
+                var rows = [];
+                (seasons || []).forEach(function (season) {
+                    var number = Number(season.season_number);
+                    if (!Number.isSafeInteger(number) || number < 0 || !Array.isArray(season.episodes)) return;
+                    season.episodes.forEach(function (episode) {
+                        var index = Number(episode.episode_number);
+                        if (Number.isSafeInteger(index) && index > 0) rows.push(row(number,index));
+                    });
+                });
+                show(rows.sort(function (a,b) { return a.season-b.season || a.episode-b.episode; }));
+            });
+        } else {
+            readResponse(host+'/api/v1/embed?id='+id+'&type=movie',8000,function (response) {
+                var player = new URL(JSON.parse(response.responseText).player_url);
+                return player.origin === host && player.pathname === path;
+            },function (available) { show(available ? [row()] : []); });
+        }
+    }
     function availableSource(key,movie,label,current,done,quick,screenOpen) {
         if (key === 'z01') { done(z01Source(movie,current)); return; }
+        if (key === 'embedheaven') { embedHeavenSource(movie,current,done); return; }
         if (key === 'hdhub') { hdHubSource(movie,current,done); return; }
         if (key === 'archive') {
             var sample = archiveSample(movie);
@@ -1749,7 +1809,7 @@
         var savedSource = lampa.Storage.get('open4k_default_source', '');
         var pref = savedSource || 'cdnvideohub';
         var sources = names;
-        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','z01'];
+        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','embedheaven','z01'];
         if (!isSeries(movie) || archiveSample(movie)) order.push('archive');
         if (!Object.prototype.hasOwnProperty.call(names,pref)) {
             pref = 'cdnvideohub';
@@ -1832,7 +1892,7 @@
             function closeMenu() { ++menuRevision; previewKey = null; }
             var remaining = ['hdhub'].concat(order.filter(function (key) { return key !== 'hdhub'; }))
                 .filter(function (key) {
-                    return key !== 'z01' && qualityCache(movie,key) === undefined;
+                    return key !== 'z01' && key !== 'embedheaven' && qualityCache(movie,key) === undefined;
                 });
             function previewNext() {
                 if (!valid() || !remaining.length) return;
@@ -1995,8 +2055,7 @@
             var visibleSeasons = new Set();
             rows.forEach(function (row) {
                 var item = control(list,'o4-row','',function () {
-                    if (row.episode != null) playSeason(rows.filter(function (r) { return r.season === row.season; }),row);
-                    else row.action();
+                    playRow(row,rows);
                 });
                 var episode = row.episode != null, id = episode ? row.season+'x'+row.episode : row.id;
                 if (id) {
@@ -2235,7 +2294,7 @@
                             if (!episodes.length) { lampa.Noty.show('Источник не вернул серии для этой карточки'); return; }
                             showPicker(names[key],episodes.map(function (episode) {
                                 return {title:episode.title,subtitle:episode.subtitle,action:function () {
-                                    playSeason(episodes.filter(function (row) { return row.season === episode.season; }),episode);
+                                    playRow(episode,episodes);
                                 }};
                             }),'content',back);
                         }
