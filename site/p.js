@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('040cc190ec3ae88b89ee8c3749d111513d9b947d8673e283fc43a2814c808841'));
+}('c6553c427503a878cd2ad6ab5788a998333cc53e350bf8d57d96a9c5836577d9'));
 
 (function () {
     'use strict';
@@ -1566,22 +1566,53 @@
                 typeof plugin.onContextLauch === 'function';
         });
     }
-    function externalProvider(key,movie) {
+    var z01Script = 'https://z01.online/online.js', z01Waiting;
+    function hasZ01() {
+        return !!(lampa.Component && lampa.Component.get && lampa.Component.get('lampac_z'));
+    }
+    function loadZ01(done) {
+        if (z01Waiting) { z01Waiting = done; return; }
+        if (hasZ01()) { done(true); return; }
+        z01Waiting = done;
+        var script = document.createElement('script'), finished = false;
+        var timer = window.setTimeout(function () { finish(false); },15000);
+        function finish(ok) {
+            if (finished) return;
+            finished = true;
+            window.clearTimeout(timer);
+            script.onload = script.onerror = null;
+            if (!ok && script.parentNode) script.parentNode.removeChild(script);
+            var callback = z01Waiting;
+            z01Waiting = null;
+            callback(ok);
+        }
+        script.async = true;
+        script.src = z01Script;
+        script.onload = function () { finish(hasZ01()); };
+        script.onerror = function () { finish(false); };
+        lampa.Noty.show('Подключаем Z01…');
+        (document.head || document.body).appendChild(script);
+    }
+    function externalProvider(key,movie,current) {
         var label = names[key], client, action, notice;
         if (key === 'remux' || key === 'alloha') {
-            if (lampa.Activity && lampa.Component && lampa.Component.get && lampa.Component.get('lampac_z')) {
+            if (lampa.Activity && lampa.Component && lampa.Component.get) {
                 client = 'Z01';
                 action = function () {
-                    var card = Object.assign({},movie);
-                    card.imdb_id = card.imdb_id || (card.external_ids || {}).imdb_id;
-                    card.kinopoisk_id = card.kinopoisk_id || card.kp_id;
-                    var title = cardTitle(card);
-                    lampa.Activity.push({component:'lampac_z',title:label+' · '+title,url:'',
-                        movie:card,search:title,search_one:card.title || card.name || title,
-                        search_two:card.original_title || card.original_name || title,page:1});
+                    var active = lampa.Activity.active && lampa.Activity.active();
+                    loadZ01(function (ok) {
+                        if (!current() || lampa.Activity.active && active !== lampa.Activity.active()) return;
+                        if (!ok) { lampa.Noty.show('Не удалось подключить Z01. Нажмите ещё раз.'); return; }
+                        var card = Object.assign({},movie);
+                        card.imdb_id = card.imdb_id || (card.external_ids || {}).imdb_id;
+                        card.kinopoisk_id = card.kinopoisk_id || card.kp_id;
+                        var title = cardTitle(card);
+                        lampa.Activity.push({component:'lampac_z',title:label+' · '+title,url:'',
+                            movie:card,search:title,search_one:card.title || card.name || title,
+                            search_two:card.original_title || card.original_name || title,page:1});
+                    });
                 };
-            } else notice = key === 'remux' ?
-                'Для iRemux добавьте https://z01.online/online.js в расширения Lampa и заново откройте карточку.' :
+            } else notice = key === 'remux' ? 'Эта версия Lampa не поддерживает открытие Z01 из карточки.' :
                 'Укажите адрес адаптера Alloha в настройках «Открытое 4K» или подключите Z01 для доступа к Alloha 4K VIP.';
         } else if (key === 'mango') {
             var plugin = installedManGoClient();
@@ -1592,13 +1623,14 @@
         } else return null;
         return {quality:function () { return 0; },checkOnSelection:true,
             setupStatus:action ? 'Открывается через '+client : 'Нужно подключение',notice:notice,rows:action ? [{
-                title:'Открыть в '+client,subtitle:'Выберите '+(key === 'alloha' ? 'Alloha 4K VIP' : label)+' в списке источников',action:action
+                title:client === 'Z01' && !hasZ01() ? 'Подключить и открыть Z01' : 'Открыть в '+client,
+                subtitle:'Выберите '+(key === 'alloha' ? 'Alloha 4K VIP' : label)+' в списке источников',action:action
             }] : []};
     }
     function availableSource(key,movie,label,current,done,quick,screenOpen) {
         var endpoint = configuredEndpoint(key);
         if (!endpoint) {
-            var external = externalProvider(key,movie);
+            var external = externalProvider(key,movie,current);
             if (external) { done(external); return; }
         }
         if (key === 'hdhub') { hdHubSource(movie,current,done); return; }
