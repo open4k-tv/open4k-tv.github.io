@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('80d7a00a4d2dc827b0faf3358ace186d44d5920e9e91858f618608e4eb314305'));
+}('040cc190ec3ae88b89ee8c3749d111513d9b947d8673e283fc43a2814c808841'));
 
 (function () {
     'use strict';
@@ -1235,7 +1235,7 @@
         configurableSources.forEach(function (key) {
             api.addParam({
                 component:'open4k',
-                param:{name:'open4k_'+key+'_endpoint',type:'input',default:'',placeholder:'https://example.com/lite/'+key},
+                param:{name:'open4k_'+key+'_endpoint',type:'input',values:'',default:'',placeholder:'https://example.com/lite/'+key},
                 field:{name:'Адрес источника '+names[key],description:'Полный адрес адаптера Lampac с включённым проксированием видео.'}
             });
         });
