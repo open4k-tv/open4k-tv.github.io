@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('87fe041f4081fdf31c8492c9be7a29a5d2b52ef433d5669f90d511fe21d19e5b'));
+}('d7472494fa16acecc7135c2d5ffb436a1e175b34c509ce0539eb72f6dd127c04'));
 
 (function () {
     'use strict';
@@ -1234,9 +1234,8 @@
                 sample.kp && String(kp) === sample.kp);
         });
     }
-    function prepareArchivePlayer(url) {
-        // Lampa creates its HTML video with anonymous CORS. Archive serves these
-        // direct files as ordinary media, without CORS on the range responses.
+    function prepareDirectPlayer(url) {
+        // Some direct-file CDNs allow ordinary media loads but omit CORS on redirects or ranges.
         function cleanup() {
             document.removeEventListener('loadstart',onLoad,true);
             clearTimeout(timer);
@@ -1274,7 +1273,7 @@
                 title:sample.episode ? 'Серия 1' : 'Воспроизвести',
                 subtitle:qualityLabel(tier)+(sample.episode ? ' (AI-апскейл)' : '')+' · '+sample.file.split('.').pop().toUpperCase(),
                 action:function (transition) {
-                    prepareArchivePlayer(url);
+                    prepareDirectPlayer(url);
                     startWatching({title:title,url:url,launch_player:'lampa'},movie,sample.season,sample.episode,transition);
                 }};
             done({title:names.archive,rows:[row],quality:function () { return row.tier; },minutes:function () { return minutes; }});
@@ -1344,6 +1343,84 @@
         entries.push({id:id,value:value,until:now+(value ? 1800000 : 60000)});
         lampa.Storage.set(storageKey,entries);
     }
+    var hubCatalogCache = new Map(), hubCatalogPending = new Map();
+    function hubCatalog(url,valid,done) {
+        var cached = hubCatalogCache.get(url);
+        if (cached && cached.until > Date.now()) { done(cached.streams); return; }
+        var waiter = {valid:valid,done:done}, waiting = hubCatalogPending.get(url);
+        if (waiting) { waiting.push(waiter); return; }
+        waiting = [waiter];
+        hubCatalogPending.set(url,waiting);
+        function load(attempt) {
+            if (!waiting.some(function (w) { return w.valid(); })) { hubCatalogPending.delete(url); return; }
+            readResponse(url,30000,function (r) { return JSON.parse(r.responseText).streams; },function (streams) {
+                var busy = Array.isArray(streams) && streams.some(function (s) { return s && !s.url && /server busy/i.test(s.title); });
+                if ((busy || !Array.isArray(streams)) && attempt < 2) {
+                    window.setTimeout(function () { load(attempt+1); },1000*(attempt+1)); return;
+                }
+                if (Array.isArray(streams) && streams.some(function (s) { return s && s.url && /\|\s*4khdhub\s*$/i.test(s.title); })) {
+                    if (hubCatalogCache.size >= 64) hubCatalogCache.delete(hubCatalogCache.keys().next().value);
+                    hubCatalogCache.set(url,{streams:streams,until:Date.now()+30000});
+                }
+                hubCatalogPending.delete(url);
+                waiting.forEach(function (w) { if (w.valid()) w.done(streams); });
+            });
+        }
+        load(0);
+    }
+    function hubMedia(url,done) {
+        var req = new XMLHttpRequest(), finished = false;
+        var player = lampa.Storage.field && lampa.Storage.field('player');
+        var inner = !player || /^(inner|lampa|html5)$/i.test(player);
+        function finish(ok) {
+            if (finished) return;
+            finished = true;
+            var address = /^https:\/\//i.test(req.responseURL || '') ? req.responseURL : url;
+            req.abort();
+            done(ok ? address : '');
+        }
+        req.open('GET',url,true);
+        req.timeout = 12000;
+        req.responseType = 'arraybuffer';
+        req.setRequestHeader('Range','bytes=0-8191');
+        req.onprogress = function (e) {
+            if (finished || e.loaded <= 8192) return;
+            if (req.status === 200 && (inner || !/^video\//i.test(req.getResponseHeader('Content-Type') || ''))) {
+                req.abort();
+                checkMedia();
+            } else finish(req.status === 200 && /^video\//i.test(req.getResponseHeader('Content-Type') || ''));
+        };
+        req.onload = function () {
+            var b = new Uint8Array(req.response || []);
+            var file = (req.status === 206 || req.status === 200) && b.length >= 8 &&
+                (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 ||
+                b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70 ||
+                /^video\//i.test(req.getResponseHeader('Content-Type') || ''));
+            if (file && inner) checkMedia(); else finish(file);
+        };
+        function checkMedia() {
+            // XHR cannot distinguish a failed request from a readable media file without CORS.
+            var media = document.createElement('video');
+            var timer = window.setTimeout(function () { complete(false); },15000);
+            function complete(ok) {
+                window.clearTimeout(timer);
+                media.onloadeddata = media.onerror = null;
+                media.removeAttribute('src');
+                media.load();
+                finish(ok);
+            }
+            media.preload = 'auto';
+            media.muted = true;
+            media.onloadeddata = function () { complete(media.videoWidth > 0); };
+            media.onerror = function () { complete(false); };
+            media.src = url;
+            var decoding = media.play && media.play();
+            if (decoding && decoding.catch) decoding.catch(function () {});
+        }
+        req.onerror = checkMedia;
+        req.ontimeout = function () { finish(false); };
+        req.send();
+    }
     function hdHubSource(movie,current,done) {
         resolveMovieIds(Object.assign({},movie,{kp_id:null,kinopoisk_id:null}),function (ids) {
             if (!current()) return;
@@ -1356,19 +1433,27 @@
             });
             var config = {DebridServices:[provider],Languages:[],Resolutions:[],Scrapers:[],IndexerScrapers:[],ScrapersConfigured:true};
             var base = 'https://sooti.click/'+encodeURIComponent(JSON.stringify(config))+'/stream/';
-            var peak = 0, selectedTier;
+            var peak = 0, selectedTier, playRevision = 0;
             function releases(path,valid,ready) {
-                readResponse(base+path+'.json',25000,function (r) { return JSON.parse(r.responseText).streams; },function (streams) {
+                hubCatalog(base+path+'.json',valid,function (streams) {
                     if (!valid()) return;
                     var files = (Array.isArray(streams) ? streams : []).filter(function (s) {
                         return s && /^https:\/\/sooti\.click\//i.test(s.url) && /\|\s*4khdhub\s*$/i.test(s.title);
-                    }).map(function (s) {
+                    }).reduce(function (files,s) {
+                        var same = files.find(function (f) { return f.release === s.title && f.name === s.name; });
+                        if (same) {
+                            if (same.urls.indexOf(s.url) < 0) same.urls.push(s.url);
+                            return files;
+                        }
                         var label = String(s.name || '');
                         var match = /\b(\d{3,4})p\b/i.exec(label);
                         var tier = /\b(?:4k|uhd)\b/i.test(label) ? 2160 : match ? +match[1] : 0;
                         var size = /\b[\d.,]+\s*(?:GB|MB|TB)\b/i.exec(s.title);
-                        return {url:s.url,tier:tier,title:[qualityLabel(tier) || 'Без метки качества',size && size[0]].filter(Boolean).join(' · ')};
-                    });
+                        var codec = /\b(?:HEVC|[HX][ .-]?265)\b/i.test(s.title) ? 'H.265' :
+                            /\b(?:AVC|[HX][ .-]?264)\b/i.test(s.title) ? 'H.264' : '';
+                        files.push({url:s.url,urls:[s.url],name:s.name,release:s.title,tier:tier,title:[qualityLabel(tier) || 'Без метки качества',codec,size && size[0]].filter(Boolean).join(' · ')});
+                        return files;
+                    },[]);
                     peak = files.reduce(function (max,f) { return Math.max(max,f.tier); },0);
                     var tiers = Array.from(new Set(files.map(function (f) { return f.tier; }).filter(Boolean)));
                     var labels = tiers.sort(function (a,b) { return b-a; }).map(qualityLabel).join(', ');
@@ -1378,8 +1463,20 @@
                 });
             }
             function launch(file,season,episode,transition) {
-                selectedTier = file.tier;
-                return startWatching({title:cardTitle(movie),url:file.url,launch_player:'lampa'},movie,season,episode,transition);
+                var revision = ++playRevision, address;
+                function valid() { return revision === playRevision && current() && (!transition || !transition.current || transition.current()); }
+                anyAvailable(file.urls,function (url,next) {
+                    hubMedia(url,function (resolved) { address = resolved; next(!!resolved); });
+                },function (ok) {
+                    if (!ok) {
+                        if (transition && transition.failed) transition.failed();
+                        else lampa.Noty.show('Не удалось воспроизвести выбранный релиз 4KHDHub');
+                        return;
+                    }
+                    selectedTier = file.tier;
+                    prepareDirectPlayer(address);
+                    startWatching({title:cardTitle(movie),url:address},movie,season,episode,transition);
+                },valid);
             }
             if (!isSeries(movie)) {
                 releases('movie/'+imdb,current,function (files) {
@@ -1399,7 +1496,8 @@
                 }).sort(function (a,b) { return a.season-b.season || a.episode-b.episode; }).map(function (ep) {
                     return {season:ep.season,episode:ep.episode,title:'Серия '+ep.episode,subtitle:names.hdhub,
                         action:function (transition) {
-                            function valid() { return current() && (!transition || !transition.current || transition.current()); }
+                            var selection = ++playRevision;
+                            function valid() { return selection === playRevision && current() && (!transition || !transition.current || transition.current()); }
                             releases('series/'+ep.id,valid,function (files) {
                                 if (!files.length) {
                                     if (transition && transition.failed) transition.failed();
