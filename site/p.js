@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('c6553c427503a878cd2ad6ab5788a998333cc53e350bf8d57d96a9c5836577d9'));
+}('b8574c0a2f937334bfb6cb4afb1394813e23129a8930d332f21e72d3b386f017'));
 
 (function () {
     'use strict';
@@ -117,9 +117,7 @@
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>';
     var names = {collaps:'Collaps',lordfilm:'LordFilm',hdvb:'HDVB',hdhub:'4KHDHub',cdnvideohub:'VideoHUB',veoveo:'VeoVeo',
-        archive:'Internet Archive (тест)',alloha:'Alloha',mango:'ManGO',remux:'iRemux'};
-    var configurableSources = ['alloha','mango'];
-    var externalSources = configurableSources.concat('remux');
+        archive:'Internet Archive (тест)',z01:'Z01'};
 
     var vixCatalog, vixLoadedAt = 0, vixWaiting = [];
 
@@ -708,7 +706,7 @@
             var base = r.responseURL || url;
             function address(value) {
                 var resolved = new URL(value,base);
-                return resolved.protocol === 'https:' || resolved.protocol === 'http:' && resolved.origin === new URL(url).origin ? resolved.href : '';
+                return resolved.protocol === 'https:' ? resolved.href : '';
             }
             var streams = [];
             for (var i=0;i<lines.length-1;i++) {
@@ -766,9 +764,8 @@
         });
     }
     var checkedMedia = new Map(), checkingMedia = new Map(), manifestCache = new Map();
-    function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,endpoint) {
-        var base = endpoint || 'https://z01.online/lite/' + key;
-        var proxyBase = endpoint && new URL(endpoint).origin+'/proxy/';
+    function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen) {
+        var base = 'https://z01.online/lite/' + key;
         var title = cardTitle(movie), query = catalogQuery(movie);
         sourceName = sourceName || names[key] || key;
         var ratings = Object.create(null), ratedUrls = Object.create(null), peak = 0, playRequest = 0;
@@ -779,17 +776,10 @@
         }
         function apiUrl(url) {
             if (typeof url !== 'string' || url.indexOf(base) !== 0 || !/^[/?]/.test(url.slice(base.length))) return '';
-            if (endpoint) {
-                var address = new URL(url);
-                if (address.origin+address.pathname !== endpoint && address.href.indexOf(endpoint+'/') !== 0) return '';
-                address.searchParams.set('rjson','true');
-                return address.href;
-            }
             return url.replace(/([?&])rjson=[^&]*(&|$)/,'$1') + (url.indexOf('?') < 0 ? '?' : '&') + 'rjson=true';
         }
         function mediaUrl(url) {
             if (typeof url !== 'string') return false;
-            if (endpoint) return url.indexOf(proxyBase) === 0 && !/[\s\\<>"']/.test(url);
             if (key === 'veoveo') return /^https:\/\/(?:api\.rstprgapipt\.com|[a-z0-9-]+\.mvapspdmpg\.com)\/[^\s\\<>"]+$/i.test(url);
             return /^https:\/\/z01\.online\/proxy\/[^\s<>"]+$/.test(url);
         }
@@ -822,43 +812,37 @@
             if (manifestCache.size >= 256) manifestCache.delete(manifestCache.keys().next().value);
             manifestCache.set(manifestKey,entry);
             function display() {
-                variants.sort(function (a,b) { return qualityTier(b.w,b.h)-qualityTier(a.w,a.h) ||
-                    b.w-a.w || b.h-a.h || Number(b.url === item.url)-Number(a.url === item.url); });
+                variants.sort(function (a,b) { return b.w-a.w || b.h-a.h || Number(b.url === item.url)-Number(a.url === item.url); });
                 var waiters = entry.waiters;
                 entry.waiters = null; entry.list = variants; entry.audio = multiAudio;
                 entry.until = variants.length ? Date.now()+30000 : 0;
                 waiters.forEach(function (fn) { fn(variants,multiAudio); });
             }
-            function readManifest(address,listedHeight,ready) {
-                readResponse(address,8000,function (r) {
-                    var lines = r.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
-                    if (lines[0] !== '#EXTM3U') return;
-                    if (address === item.url && !listedHeight) multiAudio = lines.some(function (line) {
-                        return line.indexOf('#EXT-X-MEDIA:') === 0 && /\bTYPE=AUDIO\b/.test(line) && /\bURI="/.test(line);
-                    });
-                    lines.forEach(function (line,i) {
-                        if (/^#EXT-X-STREAM-INF:/.test(line) && lines[i+1] && lines[i+1][0] !== '#') {
-                            var size = /\bRESOLUTION=(\d+)x(\d+)/.exec(line);
-                            var variant = new URL(lines[i+1],r.responseURL || address).href;
-                            add(size ? +size[1] : 0,size ? +size[2] : listedHeight,hlsUrl(variant),variant);
-                        }
-                    });
-                    if (lines.some(function (line) { return /^#EXTINF:/.test(line); })) {
-                        add(0,listedHeight,hlsUrl(address),address,{responseText:r.responseText,responseURL:r.responseURL || address});
-                    }
-                },ready);
-            }
-            var quality = item.quality || {};
-            var files = Object.keys(quality).filter(function (k) {
-                return /^\d{3,4}p$/.test(k) && mediaUrl(quality[k]);
-            });
+            var files = Object.keys(item.quality || {}).filter(function (k) {
+                return /^\d{3,4}p$/.test(k) && mediaUrl(item.quality[k]);
+            }).map(function (k) { return item.quality[k]; }).filter(function (url,i,urls) { return urls.indexOf(url) === i; });
             if (files.length) {
-                checkAll(files,function (tier,next) {
-                    var url = quality[tier];
-                    if (endpoint) readManifest(url,parseInt(tier,10),next);
-                    else mp4Size(url,function (s) { if (s) add(s.w || 0,s.h || 0,url); next(); });
-                },display);
-            } else readManifest(item.url,0,display);
+                var remaining = files.length;
+                files.forEach(function (url) {
+                    mp4Size(url,function (s) { if (s) add(s.w || 0,s.h || 0,url); if (!--remaining) display(); });
+                });
+            } else readResponse(item.url,8000,function (r) {
+                var lines = r.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+                if (lines[0] !== '#EXTM3U') return;
+                multiAudio = lines.some(function (line) {
+                    return line.indexOf('#EXT-X-MEDIA:') === 0 && /\bTYPE=AUDIO\b/.test(line) && /\bURI="/.test(line);
+                });
+                lines.forEach(function (line,i) {
+                    if (/^#EXT-X-STREAM-INF:/.test(line) && lines[i+1] && lines[i+1][0] !== '#') {
+                        var size = /\bRESOLUTION=(\d+)x(\d+)/.exec(line);
+                        var variant = new URL(lines[i+1],r.responseURL || item.url).href;
+                        add(size ? +size[1] : 0,size ? +size[2] : 0,hlsUrl(variant),variant);
+                    }
+                });
+                if (!variants.length && lines.some(function (line) { return /^#EXTINF:/.test(line); })) {
+                    add(0,0,hlsUrl(item.url),item.url,{responseText:r.responseText,responseURL:r.responseURL || item.url});
+                }
+            },display);
         }
         function hlsUrl(url) {
             // Opaque proxy paths need a format hint for Lampa's HLS engine. Fragments stay on the device.
@@ -1221,6 +1205,11 @@
     }
 
     function registerSettings() {
+        if (lampa.Storage) {
+            var saved = lampa.Storage.get('open4k_default_source','');
+            if (saved === 'alloha' || saved === 'remux') lampa.Storage.set('open4k_default_source','z01');
+            else if (saved === 'mango') lampa.Storage.set('open4k_default_source','cdnvideohub');
+        }
         var api = lampa.SettingsApi;
         if (!api) return;
         if (api.getComponent('open4k')) {
@@ -1231,13 +1220,6 @@
             component: 'open4k',
             param: { name: 'open4k_default_source', type: 'select', default: 'cdnvideohub', values: names },
             field: { name: 'Источник по умолчанию', description: 'Открывается при входе в карточку просмотра.' }
-        });
-        configurableSources.forEach(function (key) {
-            api.addParam({
-                component:'open4k',
-                param:{name:'open4k_'+key+'_endpoint',type:'input',values:'',default:'',placeholder:'https://example.com/lite/'+key},
-                field:{name:'Адрес источника '+names[key],description:'Полный адрес адаптера Lampac с включённым проксированием видео.'}
-            });
         });
     }
 
@@ -1355,12 +1337,9 @@
     // Store only display metadata. Provider playback URLs can expire independently.
     function qualityCache(movie,key,value) {
         var storageKey = 'open4k_quality_v1', now = Date.now();
-        var identity = [isSeries(movie),movie.source || '',movie.tmdb_id || movie.id || '',
+        var id = JSON.stringify([isSeries(movie),movie.source || '',movie.tmdb_id || movie.id || '',
             movie.imdb_id || (movie.external_ids || {}).imdb_id || '',movie.kinopoisk_id || movie.kp_id || '',
-            cardTitle(movie),movie.release_date || movie.first_air_date || '',key];
-        var endpoint = configuredEndpoint(key);
-        if (endpoint) identity.push(endpoint);
-        var id = JSON.stringify(identity);
+            cardTitle(movie),movie.release_date || movie.first_air_date || '',key]);
         var entries = lampa.Storage.get(storageKey,[]);
         if (!Array.isArray(entries)) entries = [];
         var hit = entries.find(function (e) { return e && e.id === id && e.until > now; });
@@ -1548,24 +1527,6 @@
             });
         });
     }
-    function configuredEndpoint(key) {
-        if (configurableSources.indexOf(key) < 0 || !lampa.Storage) return '';
-        var value = String(lampa.Storage.get('open4k_'+key+'_endpoint','') || '').trim();
-        if (!/^https?:\/\//i.test(value) || /[\s\\<>"']/.test(value)) return '';
-        try {
-            var address = new URL(value);
-            if (!address.username && !address.password && !address.search && !address.hash &&
-                /^\/lite\/[a-z0-9_-]+\/?$/i.test(address.pathname)) return address.href.replace(/\/$/,'');
-        } catch (e) {}
-        return '';
-    }
-    function installedManGoClient() {
-        var plugins = lampa.Manifest && lampa.Manifest.plugins;
-        return Array.isArray(plugins) && plugins.find(function (plugin) {
-            return plugin && /^(?:bwa(?:rc|js| cloud)?|mods['’]?s?)$/i.test(plugin.name) &&
-                typeof plugin.onContextLauch === 'function';
-        });
-    }
     var z01Script = 'https://z01.online/online.js', z01Waiting;
     function hasZ01() {
         return !!(lampa.Component && lampa.Component.get && lampa.Component.get('lampac_z'));
@@ -1593,12 +1554,14 @@
         lampa.Noty.show('Подключаем Z01…');
         (document.head || document.body).appendChild(script);
     }
-    function externalProvider(key,movie,current) {
-        var label = names[key], client, action, notice;
-        if (key === 'remux' || key === 'alloha') {
-            if (lampa.Activity && lampa.Component && lampa.Component.get) {
-                client = 'Z01';
-                action = function () {
+    function z01Source(movie,current) {
+        var supported = lampa.Activity && lampa.Component && lampa.Component.get;
+        return {
+            quality:function () { return 0; },checkOnSelection:true,
+            notice:supported ? '' : 'Эта версия Lampa не поддерживает открытие Z01 из карточки.',
+            rows:supported ? [{
+                title:hasZ01() ? 'Открыть Z01' : 'Подключить и открыть Z01',
+                action:function () {
                     var active = lampa.Activity.active && lampa.Activity.active();
                     loadZ01(function (ok) {
                         if (!current() || lampa.Activity.active && active !== lampa.Activity.active()) return;
@@ -1607,32 +1570,16 @@
                         card.imdb_id = card.imdb_id || (card.external_ids || {}).imdb_id;
                         card.kinopoisk_id = card.kinopoisk_id || card.kp_id;
                         var title = cardTitle(card);
-                        lampa.Activity.push({component:'lampac_z',title:label+' · '+title,url:'',
+                        lampa.Activity.push({component:'lampac_z',title:'Z01 · '+title,url:'',
                             movie:card,search:title,search_one:card.title || card.name || title,
                             search_two:card.original_title || card.original_name || title,page:1});
                     });
-                };
-            } else notice = key === 'remux' ? 'Эта версия Lampa не поддерживает открытие Z01 из карточки.' :
-                'Укажите адрес адаптера Alloha в настройках «Открытое 4K» или подключите Z01 для доступа к Alloha 4K VIP.';
-        } else if (key === 'mango') {
-            var plugin = installedManGoClient();
-            if (plugin) {
-                client = plugin.name;
-                action = function () { plugin.onContextLauch(Object.assign({},movie)); };
-            } else notice = 'Укажите адрес адаптера ManGO в настройках «Открытое 4K» или подключите совместимый клиент BWA или MOD’S.';
-        } else return null;
-        return {quality:function () { return 0; },checkOnSelection:true,
-            setupStatus:action ? 'Открывается через '+client : 'Нужно подключение',notice:notice,rows:action ? [{
-                title:client === 'Z01' && !hasZ01() ? 'Подключить и открыть Z01' : 'Открыть в '+client,
-                subtitle:'Выберите '+(key === 'alloha' ? 'Alloha 4K VIP' : label)+' в списке источников',action:action
-            }] : []};
+                }
+            }] : []
+        };
     }
     function availableSource(key,movie,label,current,done,quick,screenOpen) {
-        var endpoint = configuredEndpoint(key);
-        if (!endpoint) {
-            var external = externalProvider(key,movie,current);
-            if (external) { done(external); return; }
-        }
+        if (key === 'z01') { done(z01Source(movie,current)); return; }
         if (key === 'hdhub') { hdHubSource(movie,current,done); return; }
         if (key === 'archive') {
             var sample = archiveSample(movie);
@@ -1644,12 +1591,8 @@
         }
         if (key !== 'collaps') {
             onlineSource(key,movie,function (found) {
-                if (endpoint && found && found.notice) {
-                    done({rows:[],notice:found.notice,quality:function () { return 0; },setupStatus:'Требуется доступ'});
-                    return;
-                }
                 done(found && (found.seasons || found.rows && found.rows.length) ? found : null);
-            },current,null,label,true,quick && !(key === 'veoveo' && isSeries(movie)),screenOpen,endpoint);
+            },current,null,label,true,quick && !(key === 'veoveo' && isSeries(movie)),screenOpen);
             return;
         }
         resolveMovieIds(movie,function (ids) {
@@ -1666,7 +1609,7 @@
         var savedSource = lampa.Storage.get('open4k_default_source', '');
         var pref = savedSource || 'cdnvideohub';
         var sources = names;
-        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','alloha','mango','remux'];
+        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','z01'];
         if (!isSeries(movie) || archiveSample(movie)) order.push('archive');
         if (!Object.prototype.hasOwnProperty.call(names,pref)) {
             pref = 'cdnvideohub';
@@ -1728,9 +1671,7 @@
         var menuRevision = 0, previewKey;
         function qualityStatus(key) {
             var found = verified[key], tier = found && found.quality();
-            var external = externalSources.indexOf(key) >= 0 && !configuredEndpoint(key) && externalProvider(key,movie);
-            if (external) return external.setupStatus;
-            if (found && found.setupStatus) return found.setupStatus;
+            if (key === 'z01') return 'Открывает каталог Z01';
             var cached = qualityCache(movie,key);
             if (cached) return cached;
             if (cached === 0 && !found && !(source === key && inFlight)) return 'Видео недоступно · проверить ещё раз';
@@ -1751,7 +1692,7 @@
             function closeMenu() { ++menuRevision; previewKey = null; }
             var remaining = ['hdhub'].concat(order.filter(function (key) { return key !== 'hdhub'; }))
                 .filter(function (key) {
-                    return (externalSources.indexOf(key) < 0 || configuredEndpoint(key)) && qualityCache(movie,key) === undefined;
+                    return key !== 'z01' && qualityCache(movie,key) === undefined;
                 });
             function previewNext() {
                 if (!valid() || !remaining.length) return;
@@ -1764,7 +1705,7 @@
                         if (!valid()) return;
                         if (key === 'hdhub' && Array.isArray(sample) && !sample.length) {
                             qualityCache(movie,key,'Для первой серии релизы не найдены');
-                        } else if (!(found && found.setupStatus) && (key !== 'hdhub' || !qualityCache(movie,key))) {
+                        } else if (key !== 'hdhub' || !qualityCache(movie,key)) {
                             var tier = found && found.quality();
                             qualityCache(movie,key,found ? (tier ? qualityLabel(tier)+(isSeries(movie) ? ' · по проверенной серии' : '') : 'Есть в каталоге · качество не определено') : 0);
                         }
@@ -1782,7 +1723,7 @@
                 return {title:sources[key],subtitle:qualityStatus(key),key:key,selected:key === source,
                     onDraw:function (item) { sourceLabels[key] = item.find('.selectbox-item__subtitle'); refreshSourceLabel(key); }};
             }), function (row) {
-                if (source === row.key && sourceReady(row.key) && externalSources.indexOf(row.key) < 0) { displaySource(row.key); return; }
+                if (source === row.key && sourceReady(row.key) && row.key !== 'z01') { displaySource(row.key); return; }
                 if (source === row.key && inFlight) return;
                 preferred = row.key;
                 source = row.key; displayed = false;
@@ -2037,7 +1978,7 @@
             function update() {
                 if (!alive) return;
                 refreshSourceLabel(key);
-                if (found.setupStatus) return;
+                if (key === 'z01') return;
                 if (!minutes && found.minutes && found.minutes()) { minutes = found.minutes(); renderMovieMeta(); }
                 if (!found.rows || isSeries(movie)) return;
                 if (!found.rows.length) {
