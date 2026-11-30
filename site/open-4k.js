@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('5ed514faa469187438e4f9e5c8bc682d6c6905f9e0e230357d53d5cc3c93161f'));
+}('6d59e19cb789d32e3e4e8999d5360e6d126202141d53275bde03b849798297da'));
 
 (function () {
     'use strict';
@@ -1464,11 +1464,11 @@
         }
         function finish(address) {
             cancel();
-            if (current()) done(address);
+            done(address);
         }
         function next() {
             if (finished) return;
-            if (!current()) { cancel(); return; }
+            if (!current()) { finish(''); return; }
             while (pending.size < 2 && index < urls.length) start(urls[index++]);
             if (!pending.size) finish('');
         }
@@ -1494,7 +1494,12 @@
             });
             var config = {DebridServices:[provider],Languages:[],Resolutions:[],Scrapers:[],IndexerScrapers:[],ScrapersConfigured:true};
             var base = 'https://sooti.click/'+encodeURIComponent(JSON.stringify(config))+'/stream/';
-            var peak = 0, selectedTier, playRevision = 0, cancelPlayback;
+            var peak = 0, selectedTier, playRevision = 0, pendingPlayback;
+            function stopPlaybackCheck() {
+                if (!pendingPlayback) return;
+                pendingPlayback.cancel();
+                pendingPlayback = null;
+            }
             function releases(path,valid,ready) {
                 hubCatalog(base+path+'.json',valid,function (streams) {
                     if (!valid()) return;
@@ -1512,7 +1517,15 @@
                         var size = /\b[\d.,]+\s*(?:GB|MB|TB)\b/i.exec(s.title);
                         var codec = /\b(?:HEVC|[HX][ .-]?265)\b/i.test(s.title) ? 'H.265' :
                             /\b(?:AVC|[HX][ .-]?264)\b/i.test(s.title) ? 'H.264' : '';
-                        files.push({url:s.url,urls:[s.url],name:s.name,release:s.title,tier:tier,title:[qualityLabel(tier) || 'Без метки качества',codec,size && size[0]].filter(Boolean).join(' · ')});
+                        var audio = [];
+                        if (/\bAAC(?![A-Z])/i.test(s.title)) audio.push('AAC');
+                        if (/\b(?:DDP|DD\+|E[ ._-]?AC[ ._-]?3)(?![A-Z])/i.test(s.title)) audio.push('E-AC-3');
+                        var otherAudio = String(s.title).replace(/\bE[ ._-]?AC[ ._-]?3/gi,'');
+                        if (/\b(?:AC[ ._-]?3|DD(?=[ ._-]?[25][ .]?[01]))(?![A-Z])/i.test(otherAudio)) audio.push('AC-3');
+                        if (/\bDTS(?![A-Z])/i.test(s.title)) audio.push('DTS');
+                        if (/\bTrue[ ._-]?HD\b/i.test(s.title)) audio.push('TrueHD');
+                        files.push({url:s.url,urls:[s.url],name:s.name,release:s.title,tier:tier,
+                            title:[qualityLabel(tier) || 'Без метки качества',codec,audio.join(' / '),size && size[0]].filter(Boolean).join(' · ')});
                         return files;
                     },[]);
                     peak = files.reduce(function (max,f) { return Math.max(max,f.tier); },0);
@@ -1524,10 +1537,15 @@
                 });
             }
             function launch(file,season,episode,transition) {
-                if (cancelPlayback) cancelPlayback();
+                if (pendingPlayback && pendingPlayback.file === file) return;
+                stopPlaybackCheck();
                 var revision = ++playRevision;
                 function valid() { return revision === playRevision && current() && (!transition || !transition.current || transition.current()); }
-                cancelPlayback = raceHubMedia(file.urls,valid,function (address) {
+                var request = {file:file,season:season,episode:episode};
+                pendingPlayback = request;
+                request.cancel = raceHubMedia(file.urls,valid,function (address) {
+                    if (pendingPlayback === request) pendingPlayback = null;
+                    if (!valid()) return;
                     if (!address) {
                         if (transition && transition.failed) transition.failed();
                         else lampa.Noty.show('Не удалось воспроизвести выбранный релиз 4KHDHub');
@@ -1556,7 +1574,8 @@
                 }).sort(function (a,b) { return a.season-b.season || a.episode-b.episode; }).map(function (ep) {
                     return {season:ep.season,episode:ep.episode,title:'Серия '+ep.episode,subtitle:names.hdhub,
                         action:function (transition) {
-                            if (cancelPlayback) cancelPlayback();
+                            if (pendingPlayback && pendingPlayback.season === ep.season && pendingPlayback.episode === ep.episode) return;
+                            stopPlaybackCheck();
                             var selection = ++playRevision;
                             function valid() { return selection === playRevision && current() && (!transition || !transition.current || transition.current()); }
                             releases('series/'+ep.id,valid,function (files) {
