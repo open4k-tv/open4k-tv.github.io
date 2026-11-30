@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('6d59e19cb789d32e3e4e8999d5360e6d126202141d53275bde03b849798297da'));
+}('95b1aa163455bdf24b42f454b98d8e221aa72584471515d9e7ab66d94ee711cf'));
 
 (function () {
     'use strict';
@@ -1394,10 +1394,46 @@
         }
         load(0);
     }
+    function usesInnerHubPlayer() {
+        var player = lampa.Storage.field && lampa.Storage.field('player');
+        return !player || /^(inner|lampa|html5)$/i.test(player);
+    }
+    var hubBrowserAdapter;
+    function hubBrowserPlayback(file,movie) {
+        var videoPlayer = lampa.PlayerVideo;
+        if (!usesInnerHubPlayer() || !lampa.Platform || !lampa.Platform.is('browser') ||
+            !videoPlayer || !videoPlayer.registerTube || !lampa.Player.playdata) return null;
+        if (!hubBrowserAdapter) {
+            hubBrowserAdapter = videoPlayer.registerTube({
+                name:'Open4K · 4KHDHub',
+                verify:function (url) {
+                    var active = lampa.Player.playdata();
+                    return active && active.open4kHubFile && active.url === url;
+                },
+                create:function (setVideo) {
+                    // A plain video can play cross-origin files without CORS. Routing it through
+                    // Web Audio normalization would silence those same files in the browser.
+                    var media = document.createElement('video');
+                    media.className = 'player-video__video';
+                    media.preload = 'auto';
+                    media.setAttribute('playsinline','');
+                    setVideo(media);
+                    return window.$(media);
+                }
+            });
+        }
+        if (!hubBrowserAdapter) return null;
+        var index = 0;
+        return {title:cardTitle(movie),url:file.urls[index],launch_player:'lampa',open4kHubFile:true,
+            error:function (active,next) {
+                if (index+1 < file.urls.length) {
+                    active.url = file.urls[++index];
+                    next(active.url);
+                }
+            }};
+    }
     function hubMedia(url,done) {
         var request, media, finished = false;
-        var player = lampa.Storage.field && lampa.Storage.field('player');
-        var inner = !player || /^(inner|lampa|html5)$/i.test(player);
         function stop() {
             if (finished) return false;
             finished = true;
@@ -1427,7 +1463,7 @@
             var decoding = media.play && media.play();
             if (decoding && decoding.catch) decoding.catch(function () {});
         }
-        if (inner) decode();
+        if (usesInnerHubPlayer()) decode();
         else {
             // External players may handle formats that the HTML video element cannot decode.
             request = new XMLHttpRequest();
@@ -1541,6 +1577,12 @@
                 stopPlaybackCheck();
                 var revision = ++playRevision;
                 function valid() { return revision === playRevision && current() && (!transition || !transition.current || transition.current()); }
+                var browserPlayback = hubBrowserPlayback(file,movie);
+                if (browserPlayback) {
+                    selectedTier = file.tier;
+                    startWatching(browserPlayback,movie,season,episode,transition);
+                    return;
+                }
                 var request = {file:file,season:season,episode:episode};
                 pendingPlayback = request;
                 request.cancel = raceHubMedia(file.urls,valid,function (address) {
