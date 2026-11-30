@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('95b1aa163455bdf24b42f454b98d8e221aa72584471515d9e7ab66d94ee711cf'));
+}('2a7733380b7b393254cb4d2dbd9349f41d1895ef68f7ea4e8635ca77abef054b'));
 
 (function () {
     'use strict';
@@ -1414,6 +1414,30 @@
                     // A plain video can play cross-origin files without CORS. Routing it through
                     // Web Audio normalization would silence those same files in the browser.
                     var media = document.createElement('video');
+                    var playback = lampa.Player.playdata();
+                    function currentUrl(url) {
+                        return url && lampa.Player.playdata() === playback && playback.url === url;
+                    }
+                    // Lampa schedules the load after creating a custom video. Reject an old
+                    // callback's URL before it can request data for a closed episode.
+                    var source = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype,'src');
+                    Object.defineProperty(media,'src',{
+                        configurable:true,
+                        get:function () { return source.get.call(media); },
+                        set:function (url) { if (!url || currentUrl(url)) source.set.call(media,url); }
+                    });
+                    function discardStaleLoad(event) {
+                        var url = media.getAttribute('src');
+                        if (currentUrl(url)) return;
+                        event.stopImmediatePropagation();
+                        if (url) {
+                            media.pause();
+                            media.removeAttribute('src');
+                            media.load();
+                        }
+                    }
+                    media.addEventListener('loadstart',discardStaleLoad);
+                    media.addEventListener('error',discardStaleLoad);
                     media.className = 'player-video__video';
                     media.preload = 'auto';
                     media.setAttribute('playsinline','');
