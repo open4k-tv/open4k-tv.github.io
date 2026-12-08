@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('8089f00b17fef7599d1a6423fbe5751541de18cd7da6c62f8cd5b2ebc14dab04'));
+}('707af572d0712808ce3f89d9f4e27a933cf094dbf1977e8963c06222c1087983'));
 
 (function () {
     'use strict';
@@ -506,7 +506,7 @@
         lampa.Player.play(video);
         return video;
     }
-    function playSeason(rows,selected,options) {
+    function playSeason(rows,selected,selectionCurrent) {
         var player = lampa.Player, active, activeIndex;
         function makeEntry(row,index) {
             var entry = {season:row.season,episode:row.episode,title:'S'+row.season+' · E'+row.episode+' — '+row.title};
@@ -515,8 +515,8 @@
                 function current() { return player.opened() && player.playdata() === previous; }
                 row.action({
                     current:current,
-                    failed:function () {
-                        if (current()) { player.close(); lampa.Noty.show('Не удалось загрузить серию'); }
+                    failed:function (message) {
+                        if (current()) { player.close(); lampa.Noty.show(message || 'Не удалось загрузить серию'); }
                     },
                     ready:function (video) {
                         if (!current()) return;
@@ -532,14 +532,13 @@
             return entry;
         }
         var playlist = rows.map(makeEntry);
-        selected.action({selectionCurrent:options && options.current,failed:options && options.failed,ready:function (video) {
-            if (options && !options.current()) return;
+        selected.action({selectionCurrent:selectionCurrent,ready:function (video) {
+            if (selectionCurrent && !selectionCurrent()) return;
             activeIndex = rows.indexOf(selected);
             playlist[activeIndex] = video;
             active = video;
             player.play(video);
             if (player.playlist) player.playlist(playlist);
-            if (options && options.started) options.started();
             return video;
         }});
     }
@@ -1137,7 +1136,7 @@
             else readCatalog(apiUrl(item.url),check,film);
         }
         function playVoices(choices,initial,caption,transition,loadingVoices) {
-            var active = initial, revision = 0, work, resume, playbackFailure, request = ++playRequest;
+            var active = initial, revision = 0, work, resume, request = ++playRequest;
             function tracks() {
                 return choices.map(function (v,i) {
                     return {get name() { return withQuality(String(v.label).replace(/[<>]/g,''),ratings[v.item.url]); },ignore_translate:true,selected:i === active,
@@ -1152,7 +1151,7 @@
             function mark(index) {
                 (work && work.voiceovers || []).forEach(function (track,i) { track.selected = track.enabled = i === index; });
             }
-            function select(index) {
+            function select(index,playbackFailure) {
                 if (work) {
                     mark(active);
                     if (index === active) return;
@@ -1176,23 +1175,24 @@
                     playbackFailure = playbackFailure || reason;
                     if (playback) window.clearTimeout(playback.timer);
                     if (!work && caption && index+1 < choices.length && (!playback || index < initial+2)) {
-                        select(index+1);
+                        select(index+1,playbackFailure);
                         return;
                     }
                     if (playback && !work && caption && loadingVoices && index < initial+2) {
                         resume = function (pending) {
                             if (!valid()) return;
-                            if (index+1 < choices.length) { resume = null; select(index+1); }
+                            if (index+1 < choices.length) { resume = null; select(index+1,playbackFailure); }
                             else if (!pending) { resume = null; loadingVoices = false; failed(reason); }
                         };
                         playback.timer = window.setTimeout(function () { if (resume) resume(false); },3000);
                         return;
                     }
                     if (playback) closeRequests(playback);
-                    if (!work && transition && transition.failed && transition.failed(playbackFailure) !== false) return;
-                    if (playbackFailure === 'temporary') lampa.Noty.show(sourceName+' временно не отвечает. Не удалось открыть выбранную озвучку.');
-                    else if (film) lampa.Noty.show('Не удалось открыть выбранную озвучку. Попробуйте ещё раз или выберите другую.');
-                    else unavailable();
+                    var message = playbackFailure === 'temporary' ?
+                        sourceName+' временно не отдаёт видео. Попробуйте позже.' :
+                        sourceName+' не вернул ссылку на видео.';
+                    if (!work && transition && transition.failed) transition.failed(message);
+                    else lampa.Noty.show(message);
                 }
                 var retried = false;
                 function recover(activeWork,reload) {
@@ -2780,41 +2780,7 @@
             if (!/^(lordfilm|cdnvideohub|hdvb|veoveo)$/.test(source)) { playSeason(rows,row); return; }
             var ticket = ++episodeLaunch, revision = seasonRevision, key = source;
             function current() { return alive && ticket === episodeLaunch && revision === seasonRevision && source === key; }
-            function failed(reason) {
-                if (reason !== 'temporary' || !/^(lordfilm|cdnvideohub|veoveo)$/.test(key) || !current()) return false;
-                var finished = false, started = false;
-                function valid() { return !finished && current(); }
-                function providerCurrent() { return current() && (!finished || started); }
-                function finish(opened) {
-                    if (!valid()) return;
-                    started = opened;
-                    finished = true;
-                    window.clearTimeout(timer);
-                    lampa.Noty.show(sources[key]+' временно не отдаёт видео. '+
-                        (started ? 'Та же серия открыта через HDVB.' : 'На HDVB открыть эту серию тоже не удалось.'));
-                }
-                var timer = window.setTimeout(function () { finish(false); },12000);
-                availableSource('hdvb',movie,names.hdvb,providerCurrent,function (found) {
-                    if (!valid()) return;
-                    if (!found) { finish(false); return; }
-                    function open(episodes) {
-                        if (!valid()) return;
-                        var match = episodes.find(function (episode) { return +episode.season === +row.season && +episode.episode === +row.episode; });
-                        if (!match) { finish(false); return; }
-                        playSeason(episodes.filter(function (episode) { return +episode.season === +row.season; }),match,{
-                            current:valid,started:function () { finish(true); },failed:function () { finish(false); }
-                        });
-                    }
-                    if (found.rows) open(found.rows);
-                    else {
-                        var season = found.seasons.find(function (season) { return +season.number === +row.season; });
-                        if (season) season.load(open,providerCurrent);
-                        else finish(false);
-                    }
-                },true,providerCurrent);
-                return true;
-            }
-            playSeason(rows,row,{current:current,failed:failed});
+            playSeason(rows,row,current);
         }
         var queryButton = control(tools, 'o4-chip', '', function () {
             var choices = [{ title:'Указать название', edit:true }];
