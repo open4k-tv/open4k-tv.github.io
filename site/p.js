@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('51c24b29943805705971419339fc3c6201a40b37e9be5367ce13b6ae9e0de7cb'));
+}('979648bc34da5f57bc279776b90bf5b1088776f1a537b062e72236144f0ca3f6'));
 
 (function () {
     'use strict';
@@ -479,6 +479,36 @@
         if (!latest && watched.length > 1) ambiguous = true;
         return {latest:latest,records:records,ambiguous:ambiguous};
     }
+    var restoreVideoHubAudio;
+    function keepVideoHubAudio(video) {
+        var storage = lampa.Storage, player = lampa.Player, listener = player.listener;
+        if (!storage || !storage.field || !player.playdata || !listener || !listener.follow || !listener.remove) return;
+        if (restoreVideoHubAudio) restoreVideoHubAudio();
+        if (!storage.field('player_normalization')) return;
+
+        var originalField, readField;
+        function restore() {
+            listener.remove('start',start);
+            listener.remove('destroy',restore);
+            if (readField && storage.field === readField) storage.field = originalField;
+            if (restoreVideoHubAudio === restore) restoreVideoHubAudio = null;
+        }
+        function start() {
+            if (player.playdata() !== video) { restore(); return; }
+            listener.remove('start',start);
+            // Lampa reads this setting when it creates the video element, including after a quality change.
+            originalField = storage.field;
+            readField = function (key) {
+                if (key === 'player_normalization' && player.playdata() === video) return false;
+                return originalField.apply(this,arguments);
+            };
+            storage.field = readField;
+        }
+        restoreVideoHubAudio = restore;
+        listener.follow('start',start);
+        listener.follow('destroy',restore);
+    }
+
     function startWatching(video,movie,season,episode,transition) {
         var history = watchHistory(movie,[{season:season,episode:episode}]);
         var entry = history.records.get(episodeKey(season,episode));
@@ -1163,6 +1193,7 @@
                         if (!work) {
                             active = index;
                             if (choices.length > 1) video.voiceovers = tracks();
+                            if (key === 'cdnvideohub' && !isSeries(movie)) keepVideoHubAudio(video);
                             work = startWatching(video,movie,caption ? +choice.item.s : undefined,caption ? +choice.item.e : undefined,transition);
                             return;
                         }
