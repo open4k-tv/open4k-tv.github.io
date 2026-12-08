@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('e832c632088a79d266c6d5350a0257a0709e332e1eb56aa19515d927e672ea58'));
+}('3d2d728eb2cc61838c88c8cffcd49063ebdfb4c18c8e59d955c62958f7a24b34'));
 
 (function () {
     'use strict';
@@ -1335,7 +1335,18 @@
                     var number = s.s != null ? s.s : (/[?&]s=(\d+)/.exec(s.url) || /\b(\d+)\b/.exec(labelOf(s)) || [])[1];
                     return {number:Number(number),label:labelOf(s),load:function (loaded,stillHere) {
                         if (seasonPages[s.url]) { episodeRows(seasonPages[s.url],loaded,stillHere); return; }
-                        read(apiUrl(s.url),function (page) { episodeRows(page || {},loaded,stillHere); });
+                        function load(retried) {
+                            read(apiUrl(s.url),function (page,reason) {
+                                if (stillHere && !stillHere()) return;
+                                if (reason === 'temporary') {
+                                    if (!retried && /^(cdnvideohub|lordfilm)$/.test(key)) load(true);
+                                    else loaded([],sourceName+' временно не отвечает. Выберите этот сезон ещё раз, чтобы повторить загрузку.');
+                                    return;
+                                }
+                                episodeRows(page || {},loaded,stillHere);
+                            });
+                        }
+                        load(false);
                     }};
                 });
                 if (seasons.length) {
@@ -2671,9 +2682,9 @@
             seasonButton.text(season.label).show();
             list.empty(); tag(list,'o4-empty','Загрузка серий…');
             function stillHere() { return alive && ticket === seasonRevision; }
-            season.load(function (rows) {
+            season.load(function (rows,notice) {
                 if (!stillHere()) return;
-                draw(rows);
+                draw(rows,notice);
                 if (loaded) loaded(rows);
             },stillHere);
         }
@@ -3143,7 +3154,10 @@
                             function showSeasons() {
                                 showPicker(names[key],result.seasons.map(function (season) {
                                     return {title:season.label,action:function () {
-                                        season.load(function (episodes) { if (current()) showEpisodes(episodes,showSeasons); });
+                                        season.load(function (episodes,notice) {
+                                            if (!current()) return;
+                                            if (notice) lampa.Noty.show(notice); else showEpisodes(episodes,showSeasons);
+                                        });
                                     }};
                                 }),'content',showSources);
                             }
