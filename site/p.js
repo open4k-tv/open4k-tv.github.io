@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('8df62132dd56132bd51c9ecc81fecc8ea90521649d90518897423e66c4682234'));
+}('8d6ec8d07453a45a20ad5192bf7e489c9979e7130a21085e27cbb700abd81887'));
 
 (function () {
     'use strict';
@@ -153,8 +153,24 @@
         });
     }
 
-    function readResponse(url, timeout, read, done, body) {
+    function closeRequests(scope) {
+        if (!scope) return;
+        scope.closed = true;
+        if (scope.timer) window.clearTimeout(scope.timer);
+        scope.requests.forEach(function (request) { request.abort(); });
+        scope.requests.clear();
+    }
+
+    function readResponse(url, timeout, read, done, body, scope) {
+        if (scope && scope.closed) return;
         var request = new XMLHttpRequest();
+        function finish(value,reason) {
+            if (scope) {
+                scope.requests.delete(request);
+                if (scope.closed) return;
+            }
+            done(value,reason);
+        }
         try {
             request.open(body ? 'POST' : 'GET', url, true);
             request.timeout = timeout;
@@ -165,12 +181,14 @@
                 } catch (error) {
                     // Invalid provider responses count as an unavailable source.
                 }
-                done(result);
+                finish(result);
             };
-            request.onerror = request.ontimeout = request.onabort = function () { done(''); };
+            request.onerror = request.ontimeout = function () { finish(''); };
+            request.onabort = function () { finish('', 'abort'); };
+            if (scope) scope.requests.add(request);
             request.send(body || null);
         } catch (error) {
-            done('');
+            finish('');
         }
     }
 
@@ -306,6 +324,7 @@
     }
 
     function isSeries(movie) {
+        if (movie.media_type === 'movie') return false;
         return movie.media_type === 'tv' || !!(movie.first_air_date || movie.number_of_seasons || (movie.seasons || []).length);
     }
 
@@ -356,21 +375,118 @@
         return 'open4k_watched_'+(isSeries(movie) ? 'tv_' : 'film_')+
             (movie.id || movie.imdb_id || movie.kp_id || cardTitle(movie)+'_'+(movie.release_date || movie.first_air_date || ''));
     }
-    function timelineFor(movie,season,episode) {
-        if (!lampa.Timeline || !lampa.Utils || !lampa.Utils.hash || (isSeries(movie) && episode == null)) return null;
+    function timelineHash(movie,season,episode) {
         var key = historyKeyFor(movie);
         if (episode != null) key += '_s'+season+'_e'+episode;
-        var link = lampa.Timeline.link && lampa.Timeline.link(movie,season,episode);
-        return lampa.Timeline.view(lampa.Utils.hash(key),link);
+        return lampa.Utils.hash(key);
+    }
+    function timelineLink(movie,season,episode) {
+        if (!lampa.Timeline.link) return null;
+        // Lampa determines the media type from original_name.
+        var card = isSeries(movie) && !movie.original_name ?
+            Object.assign({},movie,{original_name:cardTitle(movie) || ' '}) : movie;
+        return lampa.Timeline.link(card,season,episode);
+    }
+    function timelineFilename() {
+        if (lampa.Timeline && lampa.Timeline.filename) return lampa.Timeline.filename();
+        var permit = lampa.Account && lampa.Account.Permit;
+        var profile = permit && permit.sync && permit.account && permit.account.profile;
+        return profile && profile.id != null ? 'file_view_'+profile.id : 'file_view';
+    }
+    function episodeKey(season,episode) { return season+'x'+episode; }
+    function hasProgress(road) { return road && (road.time > 0 || road.percent > 0); }
+    function timelineFor(movie,season,episode,record) {
+        if (!lampa.Timeline || !lampa.Utils || !lampa.Utils.hash || (isSeries(movie) && episode == null)) return null;
+        var road = lampa.Timeline.view(timelineHash(movie,season,episode),timelineLink(movie,season,episode));
+        if (lampa.Timeline.filename || record) {
+            // Keep the original hash and save handler while resuming the newest linked position.
+            record = record || {};
+            road.percent = +record.percent || 0;
+            road.time = +record.time || 0;
+            road.duration = +record.duration || 0;
+            road.updated = +record.updated || 0;
+        }
+        return road;
+    }
+    function watchHistory(movie,knownEpisodes) {
+        var records = new Map(), latest, ambiguous = false;
+        if (!lampa.Timeline || !lampa.Utils || !lampa.Utils.hash) return {records:records};
+
+        var series = isSeries(movie), filename = timelineFilename();
+        var stored = lampa.Storage.get(filename,'{}') || {};
+        var link = timelineLink(movie,1,1);
+        var local = lampa.Storage.get(filename+'_'+historyKeyFor(movie),'{}');
+        var legacy = lampa.Storage.get(historyKeyFor(movie),'{}');
+        var remembered = local && local.episode != null ? local : filename === 'file_view' && legacy;
+        function add(season,episode,road,canonical) {
+            if (!road) return;
+            if (series && (season == null || season === '' || !Number.isInteger(+season) || +season < 0 ||
+                episode == null || episode === '' || !Number.isInteger(+episode) || +episode < 1)) return;
+            if (series) { season = +season; episode = +episode; }
+            var key = episodeKey(season,episode), previous = records.get(key);
+            road = typeof road === 'number' ? {percent:road} : road;
+            var updated = +road.updated || 0;
+            if (!previous || updated > previous.updated || (canonical && updated === previous.updated)) {
+                records.set(key,{season:season,episode:episode,road:road,updated:updated});
+            }
+        }
+        if (link) Object.keys(stored).forEach(function (hash) {
+            var road = stored[hash];
+            if (road && road.card === link.card) {
+                if (series) add(road.season,road.episode,road);
+                else add(undefined,undefined,road);
+            }
+        });
+        function addKnown(season,episode) {
+            if (series && (season == null || episode == null)) return;
+            var road = stored[timelineHash(movie,season,episode)];
+            if (road && (!road.card || link && link.card === road.card)) add(season,episode,road,true);
+            else if (!lampa.Timeline.filename && filename === 'file_view' && !road) {
+                var legacyRoad = timelineFor(movie,season,episode);
+                if (hasProgress(legacyRoad)) add(season,episode,legacyRoad,true);
+            }
+        }
+        if (series) {
+            (Array.isArray(movie.seasons) ? movie.seasons : []).forEach(function (season) {
+                if (!season || season.season_number == null) return;
+                for (var episode = 1; episode <= season.episode_count; episode++) addKnown(+season.season_number,episode);
+                (season.episodes || []).forEach(function (episode) {
+                    if (episode && episode.episode_number != null) addKnown(+season.season_number,+episode.episode_number);
+                });
+            });
+            if (legacy && legacy.episode != null) addKnown(+legacy.season,+legacy.episode);
+            if (remembered && remembered.episode != null) addKnown(+remembered.season,+remembered.episode);
+            knownEpisodes.forEach(function (row) { addKnown(row.season,row.episode); });
+        } else addKnown();
+        var watched = Array.from(records.values()).filter(function (entry) { return hasProgress(entry.road); });
+        watched.forEach(function (entry) {
+            if (entry.updated && (!latest || entry.updated > latest.updated)) latest = entry;
+        });
+        if (!latest && remembered) {
+            var candidate = records.get(episodeKey(+remembered.season,+remembered.episode));
+            if (candidate && hasProgress(candidate.road)) latest = candidate;
+        }
+        if (!latest && watched.length === 1) latest = watched[0];
+        if (!latest && watched.length > 1) ambiguous = true;
+        return {latest:latest,records:records,ambiguous:ambiguous};
     }
     function startWatching(video,movie,season,episode,transition) {
-        var timeline = timelineFor(movie,season,episode);
+        var history = watchHistory(movie,[{season:season,episode:episode}]);
+        var entry = history.records.get(episodeKey(season,episode));
+        var timeline = timelineFor(movie,season,episode,entry && entry.road);
         if (timeline) {
             video.card = movie;
             video.timeline = timeline;
-            var save = timeline.handler;
+            var save = timeline.handler, filename = timelineFilename();
+            var localKey = filename+'_'+historyKeyFor(movie);
             timeline.handler = function (percent,time,duration) {
-                if (time > 0 && duration > 0) lampa.Storage.set(historyKeyFor(movie),{season:season,episode:episode});
+                if (filename !== timelineFilename()) return;
+                if (episode != null && (time > 0 || percent > 0)) {
+                    var previous = lampa.Storage.get(localKey,'{}');
+                    if (!previous || previous.season !== season || previous.episode !== episode) {
+                        lampa.Storage.set(localKey,{season:season,episode:episode});
+                    }
+                }
                 save(percent,time,duration);
             };
         }
@@ -425,7 +541,7 @@
         startWatching(video,movie,season,episode,transition);
     }
 
-    function collapsDash(media,done) {
+    function collapsDash(media,done,film) {
         var dash = media.dasha || media.dash;
         var validDash = typeof dash === 'string' &&
             /^https:\/\/(?:[a-z0-9-]+\.)*interkh\.com\/[a-z0-9_./%-]+\.mpd(?:\?[^\s<>"'#\\]*)?$/i.test(dash);
@@ -444,7 +560,7 @@
                 media.maxQuality = Math.max(media.maxQuality || 0,qualityTier(+size[0],+size[1]));
             }
             done(resolution);
-        });
+        },null,film);
     }
     function choosePlayback(title, media, hls, voiceIndex,movie,season,episode,transition) {
         var names = media.audio && media.audio.names;
@@ -548,7 +664,7 @@
         });
     }
 
-    function collapsSource(movie, ids, done, current) {
+    function collapsSource(movie, ids, done, current, film) {
         var urls = [];
         ids.forEach(function (id) {
             collapsMirrors.forEach(function (mirror) { urls.push(mirror + id); });
@@ -562,12 +678,14 @@
             readResponse(urls.shift(), 4000, function (request) {
                 return collapsResult(request.responseText, movie);
             }, function (result) {
+                if (!current()) return;
                 if (!result) next();
                 else if (result.url) {
                     readResponse(result.url, 4000, function (request) {
                         var manifest = request.responseText;
                         return /^\s*#EXTM3U\b/.test(manifest) ? {responseText:manifest,responseURL:request.responseURL || result.url} : null;
                     }, function (manifest) {
+                        if (!current()) return;
                         if (!manifest) next();
                         else {
                             result.masterResponse = manifest;
@@ -582,9 +700,9 @@
                             });
                             verify(result);
                         }
-                    });
+                    },null,film);
                 } else verify(result);
-            });
+            },null,film);
         }
         function verify(result) {
             var entries = result.url ? [result] : [].concat.apply([],result.seasons.map(function (s) { return s.episodes; }));
@@ -596,8 +714,8 @@
                     collapsDash(entry,function () {
                         result.maxQuality = Math.max(result.maxQuality || 0,entry.maxQuality || 0);
                         checked(true);
-                    });
-                },current,0,entry.masterResponse);
+                    },film);
+                },current,0,entry.masterResponse,film);
             },function (ok) { if (ok) ready(result); else next(); },current);
         }
         function ready(result) {
@@ -619,11 +737,16 @@
         next();
     }
 
-    function mp4Size(url,done) {
+    function mp4Size(url,done,scope) {
+        if (scope && scope.closed) return;
         var xhr = new XMLHttpRequest(), finished = false;
         function finish(size) {
             if (finished) return;
             finished = true;
+            if (scope) {
+                scope.requests.delete(xhr);
+                if (scope.closed) return;
+            }
             done(size);
         }
         function videoMime() { return /^video\/mp4\b/i.test(xhr.getResponseHeader('Content-Type') || ''); }
@@ -652,6 +775,7 @@
             }
             finish({});
         };
+        if (scope) scope.requests.add(xhr);
         xhr.send();
     }
 
@@ -675,11 +799,16 @@
         }
         next(false);
     }
-    function segmentAvailable(url,done) {
+    function segmentAvailable(url,done,scope) {
+        if (scope && scope.closed) return;
         var xhr = new XMLHttpRequest(), finished = false;
         function finish(ok) {
             if (finished) return;
             finished = true;
+            if (scope) {
+                scope.requests.delete(xhr);
+                if (scope.closed) return;
+            }
             xhr.abort();
             done(ok);
         }
@@ -697,9 +826,10 @@
                 (/^(video\/|audio\/|application\/octet-stream)/i.test(mime) || bytes[0] === 0x47 || bytes.length > 8 && bytes[4] === 0x66 && bytes[5] === 0x74));
         };
         xhr.onerror = xhr.ontimeout = function () { finish(false); };
+        if (scope) scope.requests.add(xhr);
         xhr.send();
     }
-    function checkPlaylist(url,done,current,depth,master) {
+    function checkPlaylist(url,done,current,depth,master,scope) {
         function parse(r) {
             var lines = r.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
             if (lines[0] !== '#EXTM3U') return null;
@@ -727,14 +857,14 @@
         }
         function inspect(playlist) {
             if (!current()) return;
-            if (playlist && playlist.segment) segmentAvailable(playlist.segment,function (ok) { done(ok,0,playlist.minutes); });
+            if (playlist && playlist.segment) segmentAvailable(playlist.segment,function (ok) { done(ok,0,playlist.minutes); },scope);
             else if (playlist && playlist.streams && !depth) {
                 var tier = 0, minutes = 0;
                 anyAvailable(playlist.streams,function (child,next) {
                     checkPlaylist(child.url,function (ok,unused,duration) {
                         if (ok) { tier = child.tier; minutes = duration; }
                         next(ok);
-                    },current,1);
+                    },current,1,null,scope);
                 },function (ok) { done(ok,tier,minutes); },current);
             }
             else done(false);
@@ -744,35 +874,38 @@
             try { parsed = parse(master); } catch (error) { parsed = null; }
             inspect(parsed);
         }
-        else readResponse(url,6000,parse,inspect);
+        else readResponse(url,6000,parse,inspect,null,scope);
     }
     var catalogCache = new Map(), catalogPending = new Map();
-    function readCatalog(url,done) {
-        var cached = catalogCache.get(url);
+    function readCatalog(url,done,scope) {
+        if (scope && scope.closed) return;
+        var cache = scope ? scope.catalog : catalogCache;
+        var pending = scope ? scope.catalogPending : catalogPending;
+        var cached = cache.get(url);
         if (cached && cached.until > Date.now()) { done(cached.data); return; }
-        if (catalogPending.has(url)) { catalogPending.get(url).push(done); return; }
-        catalogPending.set(url,[done]);
-        readResponse(url,10000,function (r) { return JSON.parse(r.responseText); },function (data) {
+        if (pending.has(url)) { pending.get(url).push(done); return; }
+        pending.set(url,[done]);
+        readResponse(url,10000,function (r) { return JSON.parse(r.responseText); },function (data,reason) {
             if (data && (data.method === 'play' || Array.isArray(data.data) && data.data.length)) {
-                catalogCache.delete(url);
-                if (catalogCache.size >= 128) catalogCache.delete(catalogCache.keys().next().value);
-                catalogCache.set(url,{data:data,until:Date.now()+30000});
+                cache.delete(url);
+                if (cache.size >= (scope ? 24 : 128)) cache.delete(cache.keys().next().value);
+                cache.set(url,{data:data,until:Date.now()+30000});
             }
-            var callbacks = catalogPending.get(url);
-            catalogPending.delete(url);
-            callbacks.forEach(function (fn) { fn(data); });
-        });
+            var callbacks = pending.get(url);
+            pending.delete(url);
+            callbacks.forEach(function (fn) { fn(data,reason); });
+        },null,scope);
     }
     var checkedMedia = new Map(), checkingMedia = new Map(), manifestCache = new Map();
-    function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen) {
+    function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,film) {
         var base = 'https://z01.online/lite/' + key;
         var title = cardTitle(movie), query = catalogQuery(movie);
         sourceName = sourceName || names[key] || key;
         var ratings = Object.create(null), ratedUrls = Object.create(null), peak = 0, playRequest = 0;
         function read(url,callback) {
-            readCatalog(url,function (data) {
-                if (current()) callback(data);
-            });
+            readCatalog(url,function (data,reason) {
+                if (current()) callback(data,reason);
+            },film);
         }
         function apiUrl(url) {
             if (typeof url !== 'string' || url.indexOf(base) !== 0 || !/^[/?]/.test(url.slice(base.length))) return '';
@@ -784,15 +917,15 @@
             return /^https:\/\/z01\.online\/proxy\/[^\s<>"]+$/.test(url);
         }
         function unavailable() { lampa.Noty.show('Источник не вернул доступное видео'); }
-        function qualities(item,label,vast,valid,ready,failed,limit,preferredUrl) {
+        function qualities(item,label,vast,valid,ready,failed,limit,preferredUrl,playback) {
             if (!valid()) return;
             if (!item || item.method !== 'play' || !mediaUrl(item.url)) { (failed || unavailable)(); return; }
-            var variants = [], multiAudio = false;
+            var variants = [], useMaster = false;
             function add(w,h,url,probeUrl,manifest) {
                 if (mediaUrl(url))
                     variants.push({w:w,h:h,url:url,probeUrl:probeUrl || url,manifest:manifest});
             }
-            function deliver(list,audio) {
+            function deliver(list,master) {
                 if (!valid()) return;
                 var usable = typeof limit === 'number' ? list.filter(function (v) { return qualityTier(v.w,v.h) <= limit; }) : list;
                 var best = usable.find(function (v) { return v.url === preferredUrl; }) || usable[0];
@@ -802,47 +935,57 @@
                     var tier = qualityTier(v.w,v.h);
                     if (tier && (!quality[tier+'p'] || v === best)) quality[tier+'p'] = v.url;
                 });
-                ready({title:title+' · '+label,url:audio ? hlsUrl(item.url) : best.url,quality:audio || !Object.keys(quality).length ? undefined : quality,
+                ready({title:title+' · '+label,url:master ? hlsUrl(item.url) : best.url,quality:master || !Object.keys(quality).length ? undefined : quality,
                     launch_player:'lampa',vast:item.vast || vast},usable);
             }
-            var manifestKey = key+'|'+item.url, entry = manifestCache.get(manifestKey);
+            var manifestKey = key+'|'+item.url, entry = !playback && manifestCache.get(manifestKey);
             if (entry && entry.waiters) { entry.waiters.push(deliver); return; }
-            if (entry && entry.until > Date.now()) { deliver(entry.list,entry.audio); return; }
+            if (entry && entry.until > Date.now()) { deliver(entry.list,entry.useMaster); return; }
             entry = {waiters:[deliver]};
-            if (manifestCache.size >= 256) manifestCache.delete(manifestCache.keys().next().value);
-            manifestCache.set(manifestKey,entry);
+            if (!playback) {
+                if (manifestCache.size >= 256) manifestCache.delete(manifestCache.keys().next().value);
+                manifestCache.set(manifestKey,entry);
+            }
             function display() {
                 variants.sort(function (a,b) { return b.w-a.w || b.h-a.h || Number(b.url === item.url)-Number(a.url === item.url); });
                 var waiters = entry.waiters;
-                entry.waiters = null; entry.list = variants; entry.audio = multiAudio;
+                entry.waiters = null; entry.list = variants; entry.useMaster = useMaster;
                 entry.until = variants.length ? Date.now()+30000 : 0;
-                waiters.forEach(function (fn) { fn(variants,multiAudio); });
+                waiters.forEach(function (fn) { fn(variants,useMaster); });
             }
             var files = Object.keys(item.quality || {}).filter(function (k) {
                 return /^\d{3,4}p$/.test(k) && mediaUrl(item.quality[k]);
             }).map(function (k) { return item.quality[k]; }).filter(function (url,i,urls) { return urls.indexOf(url) === i; });
-            if (files.length) {
-                var remaining = files.length;
-                files.forEach(function (url) {
-                    mp4Size(url,function (s) { if (s) add(s.w || 0,s.h || 0,url); if (!--remaining) display(); });
-                });
-            } else readResponse(item.url,8000,function (r) {
-                var lines = r.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
-                if (lines[0] !== '#EXTM3U') return;
-                multiAudio = lines.some(function (line) {
-                    return line.indexOf('#EXT-X-MEDIA:') === 0 && /\bTYPE=AUDIO\b/.test(line) && /\bURI="/.test(line);
-                });
-                lines.forEach(function (line,i) {
-                    if (/^#EXT-X-STREAM-INF:/.test(line) && lines[i+1] && lines[i+1][0] !== '#') {
-                        var size = /\bRESOLUTION=(\d+)x(\d+)/.exec(line);
-                        var variant = new URL(lines[i+1],r.responseURL || item.url).href;
-                        add(size ? +size[1] : 0,size ? +size[2] : 0,hlsUrl(variant),variant);
+            function readPlaylist() {
+                readResponse(item.url,8000,function (r) {
+                    var lines = r.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+                    if (lines[0] !== '#EXTM3U') return;
+                    useMaster = (!!playback && key === 'cdnvideohub') || lines.some(function (line) {
+                        return line.indexOf('#EXT-X-MEDIA:') === 0 && /\bTYPE=AUDIO\b/.test(line) && /\bURI="/.test(line);
+                    });
+                    lines.forEach(function (line,i) {
+                        if (/^#EXT-X-STREAM-INF:/.test(line) && lines[i+1] && lines[i+1][0] !== '#') {
+                            var size = /\bRESOLUTION=(\d+)x(\d+)/.exec(line);
+                            var variant = new URL(lines[i+1],r.responseURL || item.url).href;
+                            add(size ? +size[1] : 0,size ? +size[2] : 0,hlsUrl(variant),variant);
+                        }
+                    });
+                    if (!variants.length && lines.some(function (line) { return /^#EXTINF:/.test(line); })) {
+                        add(0,0,hlsUrl(item.url),item.url,{responseText:r.responseText,responseURL:r.responseURL || item.url});
                     }
-                });
-                if (!variants.length && lines.some(function (line) { return /^#EXTINF:/.test(line); })) {
-                    add(0,0,hlsUrl(item.url),item.url,{responseText:r.responseText,responseURL:r.responseURL || item.url});
-                }
-            },display);
+                },display,null,playback);
+            }
+            if (!files.length) { readPlaylist(); return; }
+            checkAll(files,function (url,next) {
+                if (playback && !valid()) return;
+                mp4Size(url,function (s) {
+                    if (s) add(s.w || 0,s.h || 0,url);
+                    next();
+                },playback);
+            },function () {
+                if (playback && !variants.length) readPlaylist();
+                else display();
+            });
         }
         function hlsUrl(url) {
             // Opaque proxy paths need a format hint for Lampa's HLS engine. Fragments stay on the device.
@@ -919,21 +1062,30 @@
             }
             function select(index) {
                 var ticket = ++revision, choice = choices[index];
+                if (film) closeRequests(film.playback);
                 if (work) {
                     mark(active);
                     if (index === active) return;
                 }
+                var playback;
+                if (film) {
+                    playback = film.playback = {requests:new Set()};
+                }
                 function valid() {
-                    return current() && request === playRequest && ticket === revision && (work ? lampa.Player.opened() && lampa.Player.playdata() === work : !transition || !transition.current || transition.current());
+                    return (!playback || !playback.closed) && current() && request === playRequest && ticket === revision &&
+                        (work ? lampa.Player.opened() && lampa.Player.playdata() === work : !transition || !transition.current || transition.current());
                 }
                 function failed() {
                     if (!valid()) return;
+                    if (playback) closeRequests(playback);
                     if (!work && caption && index + 1 < choices.length) { select(index + 1); return; }
                     if (!work && transition && transition.failed) transition.failed();
+                    else if (film) lampa.Noty.show('Не удалось открыть выбранную озвучку. Попробуйте ещё раз или выберите другую.');
                     else unavailable();
                 }
                 function resolve(item) {
                     qualities(item,caption || choice.label,choice.item.vast,valid,function (video) {
+                        if (playback) window.clearTimeout(playback.timer);
                         if (!work) {
                             active = index;
                             if (choices.length > 1) video.voiceovers = tracks();
@@ -947,7 +1099,17 @@
                         active = index;
                         mark(active);
                         lampa.PlayerPanel.listener.send('quality',{url:url,name:video.quality && video.quality[size] ? size : ''});
-                    },failed,ratings[choice.item.url],ratedUrls[choice.item.url]);
+                    },failed,ratings[choice.item.url],ratedUrls[choice.item.url],playback);
+                }
+                if (playback) {
+                    if (!valid()) return;
+                    playback.timer = window.setTimeout(function () {
+                        if (valid()) failed();
+                        else closeRequests(playback);
+                    },18000);
+                    if (choice.item.method === 'play') resolve(choice.item);
+                    else readResponse(apiUrl(choice.item.url),10000,function (r) { return JSON.parse(r.responseText); },resolve,null,playback);
+                    return;
                 }
                 if (key === 'lordfilm' && caption) {
                     var resolver = choice.item.method === 'call' && apiUrl(choice.item.url);
@@ -1017,19 +1179,19 @@
             }
         }
         function resultFor(data,cb) {
+            if (data && (data.rch || data.accsdb)) {
+                cb({title:sourceName,rows:[],notice:data.rch ? 'Сервер требует соединение RCH для этого источника.' : 'Сервер требует авторизацию для этого источника.'});
+                return;
+            }
             if (verify && data && data.type === 'similar') {
-                var matches = (data.data || []).filter(function (row) {
-                    return apiUrl(row.url) && query.year && String(row.year) === query.year &&
+                var matches = (Array.isArray(data.data) ? data.data : []).filter(function (row) {
+                    return row && apiUrl(row.url) && query.year && String(row.year) === query.year &&
                         [title,query.original_title].some(function (name) { return name && String(row.title).trim().toLowerCase() === name.trim().toLowerCase(); });
                 });
                 if (matches.length !== 1) { cb(null); return; }
-                read(apiUrl(matches[0].url),function (child) {
-                    if (child && child.type !== 'similar') resultFor(child,cb); else cb(null);
+                read(apiUrl(matches[0].url),function (child,reason) {
+                    if (child && child.type !== 'similar') resultFor(child,cb); else cb(null,reason);
                 });
-                return;
-            }
-            if (data && (data.rch || data.accsdb)) {
-                cb({title:sourceName,rows:[],notice:data.rch ? 'Сервер требует соединение RCH для этого источника.' : 'Сервер требует авторизацию для этого источника.'});
                 return;
             }
             if (data && (isSeries(movie) && data.type === 'movie' || !isSeries(movie) && /^(season|episode)$/.test(data.type))) { cb(null); return; }
@@ -1075,33 +1237,18 @@
             }
             function finishMovie() {
                 var rows = rowsFor(data);
-                cb(rows.length ? {title:sourceName,rows:rows,quality:function () { return peak; }} : null);
-            }
-            var candidates = (data && data.data || []).filter(playable);
-            if (verify && quick) {
-                    if (!candidates.length) { cb(null); return; }
-                    var found = {title:sourceName,rows:rowsFor(data),quality:function () { return peak; },minutes:function () { return duration; }};
+                if (!rows.length) { cb(null); return; }
+                var found = {title:sourceName,rows:rows,quality:function () { return peak; },minutes:function () { return duration; }};
+                if (quick) {
+                    found.checkOnSelection = true;
                     found.preview = function (valid,next) { previewPage(data,valid,next); };
-                    if (key === 'lordfilm') {
-                        found.checkOnSelection = true;
-                        cb(found);
-                        return;
-                    }
-                    found.more = function (update,limit) {
-                        var remaining = candidates.filter(function (item) { return ratings[item.url] == null; });
-                        checkAll(limit ? remaining.slice(0,limit) : remaining,function (item,next) {
-                            checkItem(item,function (ok) {
-                                if (ok) found.ready = true;
-                                else ratings[item.url] = false;
-                                found.rows = rowsFor(data);
-                                update();
-                                next();
-                            },screenOpen || current);
-                        },function () { found.more = null; update(); });
-                    };
-                    cb(found);
+                }
+                cb(found);
             }
-            else if (verify) checkAll(candidates,checkItem,finishMovie);
+            if (verify && !quick) {
+                var candidates = (data && Array.isArray(data.data) ? data.data : []).filter(playable);
+                checkAll(candidates,checkItem,finishMovie);
+            }
             else finishMovie();
         }
         function previewPage(page,valid,next) {
@@ -1171,20 +1318,33 @@
         }
         var search = queryString(query);
         var matchNeeded = (key === 'cdnvideohub' || key === 'veoveo') && !query.kinopoisk_id && query.year;
+        var retryLordFilm = key === 'lordfilm' && !query.kinopoisk_id && !query.imdb_id && /^\d{4}$/.test(query.year);
         function matchCatalog(callback) {
-                read('https://z01.online/lite/hdvb'+search,function (catalog) {
-                    var matches = (catalog && catalog.type === 'similar' && catalog.data || []).filter(function (row) {
-                        return row && String(row.year) === query.year && [title,movie.original_title,movie.original_name].some(function (name) {
-                            return name && String(row.title).trim().toLowerCase() === name.trim().toLowerCase();
-                        }) && /^https:\/\/z01\.online\/lite\/hdvb\?/.test(row.url);
-                    });
-                    if (matches.length !== 1) { callback(null); return; }
-                    var kp = /[?&]kinopoisk_id=([1-9]\d{0,9})(?:&|$)/.exec(matches[0].url);
-                    if (!kp) { callback(null); return; }
-                    read(base+search+'&kinopoisk_id='+kp[1],callback);
+            read('https://z01.online/lite/hdvb'+search,function (catalog) {
+                var rows = catalog && catalog.type === 'similar' && Array.isArray(catalog.data) ? catalog.data : [];
+                var matches = rows.filter(function (row) {
+                    return row && String(row.year) === query.year && [title,movie.original_title,movie.original_name].some(function (name) {
+                        return name && String(row.title).trim().toLowerCase() === name.trim().toLowerCase();
+                    }) && /^https:\/\/z01\.online\/lite\/hdvb\?/.test(row.url);
                 });
+                if (matches.length !== 1) { callback(null); return; }
+                var ids = new URL(matches[0].url).searchParams.getAll('kinopoisk_id');
+                if (ids.length !== 1 || !/^[1-9]\d{0,9}$/.test(ids[0])) { callback(null); return; }
+                read(base+search+'&kinopoisk_id='+ids[0],callback);
+            });
         }
-        if (quick && matchNeeded) {
+        if (retryLordFilm || film && matchNeeded) {
+            read(base+search,function (data,reason) {
+                if (reason === 'abort') { done(null); return; }
+                resultFor(data,function (found,cause) {
+                    if (cause === 'abort' || found && (found.notice || found.seasons || found.rows && found.rows.length)) {
+                        done(found);
+                        return;
+                    }
+                    matchCatalog(function (matched) { resultFor(matched,done); });
+                });
+            });
+        } else if (quick && matchNeeded) {
             var waiting = 2, received = false;
             function accept(data) {
                 if (received) return;
@@ -1311,7 +1471,7 @@
         video.src = url;
         video.load();
     }
-    function searchArchive(movie,current,done) {
+    function searchArchive(movie,current,done,film) {
         var query = catalogQuery(movie);
         if (query.serial || !/^\d{4}$/.test(query.year)) { done(null); return; }
         function normalize(text) { return String(text || '').toLowerCase().replace(/ё/g,'е').replace(/[^a-z0-9а-я]+/gi,' ').trim(); }
@@ -1349,13 +1509,17 @@
                         });
                     }
                     tryFile();
-                });
+                },film);
             }
             next();
-        });
+        },film);
     }
     // Store only display metadata. Provider playback URLs can expire independently.
-    function qualityCache(movie,key,value) {
+    function qualityCache(movie,key,value,film) {
+        if (film) {
+            if (value !== undefined) film.quality[key] = value;
+            return film.quality[key];
+        }
         var storageKey = 'open4k_quality_v1', now = Date.now();
         var id = JSON.stringify([isSeries(movie),movie.source || '',movie.tmdb_id || movie.id || '',
             movie.imdb_id || (movie.external_ids || {}).imdb_id || '',movie.kinopoisk_id || movie.kp_id || '',
@@ -1370,28 +1534,31 @@
         lampa.Storage.set(storageKey,entries);
     }
     var hubCatalogCache = new Map(), hubCatalogPending = new Map();
-    function hubCatalog(url,valid,done) {
-        var cached = hubCatalogCache.get(url);
+    function hubCatalog(url,valid,done,film) {
+        if (film && film.closed) return;
+        var cache = film ? film.hubCatalog : hubCatalogCache;
+        var pending = film ? film.hubPending : hubCatalogPending;
+        var cached = cache.get(url);
         if (cached && cached.until > Date.now()) { done(cached.streams); return; }
-        var waiter = {valid:valid,done:done}, waiting = hubCatalogPending.get(url);
+        var waiter = {valid:valid,done:done}, waiting = pending.get(url);
         if (waiting) { waiting.push(waiter); return; }
         waiting = [waiter];
-        hubCatalogPending.set(url,waiting);
+        pending.set(url,waiting);
         var deadline = Date.now()+18000;
         function load(attempt) {
-            if (!waiting.some(function (w) { return w.valid(); })) { hubCatalogPending.delete(url); return; }
+            if (!waiting.some(function (w) { return w.valid(); })) { pending.delete(url); return; }
             readResponse(url,Math.max(1,deadline-Date.now()),function (r) { return JSON.parse(r.responseText).streams; },function (streams) {
                 var busy = Array.isArray(streams) && streams.some(function (s) { return s && !s.url && /server busy/i.test(s.title); });
                 if ((busy || !Array.isArray(streams)) && !attempt && Date.now()+2000 < deadline) {
                     window.setTimeout(function () { load(1); },1000); return;
                 }
                 if (Array.isArray(streams) && streams.some(function (s) { return s && s.url && /\|\s*4khdhub\s*$/i.test(s.title); })) {
-                    if (hubCatalogCache.size >= 64) hubCatalogCache.delete(hubCatalogCache.keys().next().value);
-                    hubCatalogCache.set(url,{streams:streams,until:Date.now()+30000});
+                    if (cache.size >= 64) cache.delete(cache.keys().next().value);
+                    cache.set(url,{streams:streams,until:Date.now()+30000});
                 }
-                hubCatalogPending.delete(url);
+                pending.delete(url);
                 waiting.forEach(function (w) { if (w.valid()) w.done(streams); });
-            });
+            },null,film);
         }
         load(0);
     }
@@ -1543,7 +1710,7 @@
         next();
         return cancel;
     }
-    function hdHubSource(movie,current,done) {
+    function hdHubSource(movie,current,done,film) {
         resolveMovieIds(Object.assign({},movie,{kp_id:null,kinopoisk_id:null}),function (ids) {
             if (!current()) return;
             var id = ids.find(function (value) { return value.indexOf('imdb/') === 0; });
@@ -1593,9 +1760,9 @@
                     var tiers = Array.from(new Set(files.map(function (f) { return f.tier; }).filter(Boolean)));
                     var labels = tiers.sort(function (a,b) { return b-a; }).map(qualityLabel).join(', ');
                     if (files.length) qualityCache(movie,'hdhub',(labels ? labels+' · по данным каталога' : 'Есть релизы · качество не указано')+
-                        (isSeries(movie) ? ' · S'+path.split(':')[1]+' E'+path.split(':')[2] : ''));
+                        (isSeries(movie) ? ' · S'+path.split(':')[1]+' E'+path.split(':')[2] : ''),film);
                     ready(files);
-                });
+                },film);
             }
             function launch(file,season,episode,transition) {
                 if (pendingPlayback && pendingPlayback.file === file) return;
@@ -1720,10 +1887,10 @@
         };
     }
     var eneyidaOrigin = 'https://eneyida.tv';
-    function eneyidaPage(url,done) {
+    function eneyidaPage(url,done,film) {
         // The catalogue is public HTML. Use its published Lampa bridge for browser CORS.
         readResponse('https://uakino.ofreshofresh.workers.dev/proxy?url='+encodeURIComponent(url),8000,
-            function (response) { return response.responseText; },done);
+            function (response) { return response.responseText; },done,null,film);
     }
     function eneyidaMediaUrl(value,base) {
         try {
@@ -1732,7 +1899,7 @@
         } catch (error) {}
         return '';
     }
-    function eneyidaFullHD(url,valid,done) {
+    function eneyidaFullHD(url,valid,done,film) {
         readResponse(url,6000,function (response) {
             var lines = response.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
             if (lines[0] !== '#EXTM3U') return [];
@@ -1753,11 +1920,11 @@
                 checkPlaylist(level.url,function (ok) {
                     if (ok) selected = level;
                     next(ok);
-                },valid,1);
+                },valid,1,null,film);
             },function () { done(selected); },valid);
-        });
+        },null,film);
     }
-    function eneyidaSource(movie,current,done) {
+    function eneyidaSource(movie,current,done,film) {
         var template = document.createElement('template');
         if (!template.content) { done(null); return; }
         var title = cardTitle(movie), series = isSeries(movie), peak = 0;
@@ -1777,15 +1944,16 @@
         }
         function record(tier) {
             peak = Math.max(peak,tier);
-            qualityCache(movie,'eneyida',qualityLabel(peak)+' · украинская озвучка'+(series ? ' · по проверенной серии' : ''));
+            qualityCache(movie,'eneyida',qualityLabel(peak)+' · украинская озвучка'+(series ? ' · по проверенной серии' : ''),film);
         }
         var request = 0;
         function verify(entry,valid,done) {
             if (entry.checked && entry.checked.until > Date.now()) { done(entry.checked); return; }
             eneyidaFullHD(entry.url,valid,function (file) {
+                if (!valid()) return;
                 if (file) { file.until = Date.now()+30000; entry.checked = file; }
                 done(file);
-            });
+            },film);
         }
         function play(entries,season,episode,transition) {
             var ticket = ++request, chosen;
@@ -1859,7 +2027,7 @@
                         action:function (transition) { play(entry.files,entry.season,entry.episode,transition); }};
                 });
                 done(rows.length ? {rows:rows,quality:function () { return peak; }} : null);
-            });
+            },film);
         }
         var found;
         function match(url,next) {
@@ -1884,7 +2052,7 @@
                 var voices = String(label || '').replace(/^Звук\s*:\s*/i,'').split(',').map(voiceName);
                 found = {player:player,voice:voices.length === 1 ? voices[0] : ''};
                 next(true);
-            });
+            },film);
         }
         var queries = Array.from(new Set([original,title].filter(Boolean)));
         var seen = new Set();
@@ -1901,38 +2069,42 @@
                     return true;
                 }).slice(0,5);
                 anyAvailable(links,match,next,current);
-            });
+            },film);
         },function (ok) {
             if (ok) loadPlayer(found.player,found.voice);
             else done(null);
         },current);
     }
-    function availableSource(key,movie,label,current,done,quick,screenOpen) {
+    function availableSource(key,movie,label,current,done,quick,screenOpen,film) {
         if (key === 'z01') { done(z01Source(movie,current)); return; }
-        if (key === 'hdhub') { hdHubSource(movie,current,done); return; }
-        if (key === 'eneyida') { eneyidaSource(movie,current,done); return; }
+        if (key === 'hdhub') { hdHubSource(movie,current,done,film); return; }
+        if (key === 'eneyida') { eneyidaSource(movie,current,done,film); return; }
         if (key === 'archive') {
             var sample = archiveSample(movie);
             if (sample) archiveSource(movie,sample,current,function (result) {
-                if (result) done(result); else searchArchive(movie,current,done);
+                if (result) done(result); else searchArchive(movie,current,done,film);
             });
-            else searchArchive(movie,current,done);
+            else searchArchive(movie,current,done,film);
             return;
         }
         if (key !== 'collaps') {
             onlineSource(key,movie,function (found) {
                 done(found && (found.seasons || found.rows && found.rows.length) ? found : null);
-            },current,null,label,true,quick && !(key === 'veoveo' && isSeries(movie)),screenOpen);
+            },current,null,label,true,quick && !(key === 'veoveo' && isSeries(movie)),screenOpen,film);
             return;
         }
         resolveMovieIds(movie,function (ids) {
             if (!current()) return;
-            collapsSource(movie,ids,done,current);
+            collapsSource(movie,ids,done,current,film);
         });
     }
 
     function MovieScreen(options) {
         var self = this, $ = window.$, movie = options.movie || {};
+        var film = isSeries(movie) ? null : {
+            requests:new Set(),catalog:new Map(),catalogPending:new Map(),hubCatalog:new Map(),hubPending:new Map(),
+            quality:Object.create(null)
+        };
         var title = cardTitle(movie), original = movie.original_title || movie.original_name || '';
         var year = String(movie.release_date || movie.first_air_date || '').slice(0, 4);
         var query = title, alive = true, last;
@@ -1950,8 +2122,10 @@
         var side = $('<aside class="o4-info"></aside>').appendTo(root);
         var main = $('<section class="o4-main"></section>').appendTo(root);
         var tools = $('<div class="o4-tools"></div>').appendTo(main);
+        var historyLabel = tag(main,'o4-history','');
         var list = $('<div class="o4-list"></div>').appendTo(main);
-        var historyKey = historyKeyFor(movie);
+        var knownEpisodes = new Map(), progressRows = [], shownRows = [];
+        var history, continueVisible = false, historyFilename = timelineFilename();
         var seasonInfo = Object.create(null), loadingInfo = Object.create(null);
 
         function picture(path, size) {
@@ -1987,7 +2161,8 @@
         function focus() {
             if (!alive || lampa.Activity.active().activity !== self.activity || lampa.Player.opened && lampa.Player.opened()) return;
             refreshHistory();
-            var target = last && $.contains(root[0],last) ? last : list.children('.o4-row')[0] || sourceButton[0];
+            var target = last && $.contains(root[0],last) ? last :
+                continueVisible && continueButton[0] || list.children('.o4-row')[0] || sourceButton[0];
             lampa.Controller.collectionSet(root);
             lampa.Controller.collectionFocus(target,root);
         }
@@ -2002,13 +2177,13 @@
         function qualityStatus(key) {
             var found = verified[key], tier = found && found.quality();
             if (key === 'z01') return 'Открывает каталог Z01';
-            var cached = qualityCache(movie,key);
+            var cached = qualityCache(movie,key,undefined,film);
             if (cached) return cached;
             if (cached === 0 && !found && !(source === key && inFlight)) return 'Видео недоступно · проверить ещё раз';
             if (tier) return qualityLabel(tier)+(isSeries(movie) ? ' · по проверенной серии' : '');
             if (previewKey === key) return 'Проверяем качество…';
             if (!found) return checked[key] ? 'Видео недоступно · проверить ещё раз' : key === source && inFlight ? 'Проверяем доступность видео…' : 'Проверить источник';
-            if (found.more || found.probeQuality && !found.probeDone) return 'Проверяем качество…';
+            if (found.probeQuality && !found.probeDone) return 'Проверяем качество…';
             return 'Качество не определено';
         }
         function refreshSourceLabel(key) {
@@ -2020,7 +2195,7 @@
             var revision = ++menuRevision;
             function valid() { return alive && revision === menuRevision && !(lampa.Player.opened && lampa.Player.opened()); }
             function closeMenu() { ++menuRevision; previewKey = null; }
-            var remaining = ['hdhub'].concat(order.filter(function (key) { return key !== 'hdhub'; }))
+            var remaining = film ? [] : ['hdhub'].concat(order.filter(function (key) { return key !== 'hdhub'; }))
                 .filter(function (key) {
                     return key !== 'z01' && key !== 'eneyida' && qualityCache(movie,key) === undefined;
                 });
@@ -2053,8 +2228,17 @@
                 return {title:sources[key],subtitle:qualityStatus(key),key:key,selected:key === source,
                     onDraw:function (item) { sourceLabels[key] = item.find('.selectbox-item__subtitle'); refreshSourceLabel(key); }};
             }), function (row) {
-                if (source === row.key && sourceReady(row.key) && row.key !== 'z01') { displaySource(row.key); return; }
+                if (film && verified[row.key] && row.key !== 'z01') {
+                    if (source !== row.key) closeRequests(film.playback);
+                    preferred = row.key;
+                    ++checkRevision;
+                    inFlight = false;
+                    displaySource(row.key);
+                    return;
+                }
+                if (source === row.key && verified[row.key] && row.key !== 'z01') { displaySource(row.key); return; }
                 if (source === row.key && inFlight) return;
+                if (film) closeRequests(film.playback);
                 preferred = row.key;
                 source = row.key; displayed = false;
                 ++seasonRevision; seasonButton.hide();
@@ -2062,7 +2246,7 @@
                 showLoading();
                 startCheck(row.key);
             },closeMenu);
-            window.setTimeout(previewNext,250);
+            if (!film) window.setTimeout(previewNext,250);
         }
         var sourceButton = control(tools,'o4-chip','',chooseSource);
         var seasons = [], selectedSeason, seasonRevision = 0;
@@ -2080,13 +2264,18 @@
             ],function (row) { row.action(); });
             return true;
         }
-        function showSeason(season) {
+        function showSeason(season,loaded) {
             var ticket = ++seasonRevision;
             selectedSeason = season;
+            shownRows = []; progressRows = [];
             seasonButton.text(season.label).show();
             list.empty(); tag(list,'o4-empty','Загрузка серий…');
             function stillHere() { return alive && ticket === seasonRevision; }
-            season.load(function (rows) { if (stillHere()) draw(rows); },stillHere);
+            season.load(function (rows) {
+                if (!stillHere()) return;
+                draw(rows);
+                if (loaded) loaded(rows);
+            },stillHere);
         }
         var queryButton = control(tools, 'o4-chip', '', function () {
             var choices = [{ title:'Указать название', edit:true }];
@@ -2100,7 +2289,7 @@
                 if (value !== title && lampa.Search) {
                     lampa.Search.open({input:value}); return;
                 }
-                query = value; if (sourceReady(source)) displaySource(source);
+                query = value; if (verified[source]) displaySource(source);
             }
             drawer('Уточнить поиск', choices, function (row) {
                 if (row.global) lampa.Search.open({input:query});
@@ -2108,6 +2297,7 @@
                 else apply(row.value);
             });
         });
+        var continueButton = control(tools,'o4-chip o4-continue','',continueWatching).hide();
         var poster = picture(movie.poster_path,'w342');
         var still = picture(movie.backdrop_path,'w500') || poster;
         if (poster) $('<img class="o4-poster" alt="">').attr('src',poster).appendTo(side);
@@ -2122,17 +2312,114 @@
         tag(side,'o4-name',title);
         tag(side,'o4-genres',(movie.genres || []).map(function (g) { return g.name; }).filter(Boolean).join(' · '));
         tag(side,'o4-summary',movie.overview || '');
+        function episodeLabel(entry) { return 'Сезон '+entry.season+' · Серия '+entry.episode; }
+        function rememberEpisode(season,episode) {
+            knownEpisodes.set(episodeKey(season,episode),{season:season,episode:episode});
+        }
+        function followingSeason(number) {
+            return seasons.filter(function (season) { return +season.number > number; })
+                .sort(function (a,b) { return a.number-b.number; })[0];
+        }
+        function upcomingEpisode(latest,rows) {
+            return rows.filter(function (row) { return +row.season === latest.season && +row.episode > latest.episode; })
+                .sort(function (a,b) { return a.episode-b.episode; })[0];
+        }
+        function seasonHasMoreEpisodes(latest) {
+            var season = Array.isArray(movie.seasons) && movie.seasons.find(function (item) {
+                return item && +item.season_number === latest.season;
+            });
+            return season && +season.episode_count > latest.episode;
+        }
         function refreshHistory() {
-            var latest = lampa.Storage.get(historyKey,{}) || {};
-            var road = timelineFor(movie,latest.season,latest.episode);
-            var heading = 'Нет истории просмотра';
-            if (road && road.time > 0) {
-                var seconds = Math.floor(road.time);
+            if (!alive) return;
+            history = watchHistory(movie,knownEpisodes);
+            var latest = history.latest, heading = 'Нет истории просмотра', label = '';
+            if (latest) {
+                var road = latest.road, complete = road.percent >= 100;
+                var seconds = Math.floor(road.time || 0);
                 var clock = Math.floor(seconds/60)+':'+('0'+seconds%60).slice(-2);
-                heading = (latest.episode != null ? 'Сезон '+latest.season+' · Серия '+latest.episode+' · ' : '')+
-                    (road.percent >= 100 ? 'Просмотрено' : 'Остановились на '+clock);
+                var position = seconds > 0 ? clock : road.percent+'%';
+                var episode = latest.episode != null ? episodeLabel(latest)+' · ' : '';
+                heading = episode+(complete ? 'Просмотрено' : 'Остановились на '+position);
+                if (episode && !complete) label = 'Продолжить · '+episode+position;
+                if (episode && complete) {
+                    var next = upcomingEpisode(latest,shownRows);
+                    if (next || seasonHasMoreEpisodes(latest) || !selectedSeason ||
+                        +selectedSeason.number !== latest.season || followingSeason(latest.season)) {
+                        label = next ? 'Следующая серия · '+episodeLabel(next) : 'Следующая серия';
+                    }
+                }
+            } else if (history.ambiguous) {
+                heading = 'Есть просмотренные серии · выберите серию';
             }
-            list.find('.o4-history').text(heading);
+            historyLabel.text(heading).toggle(!label || latest.road.percent >= 100);
+            continueVisible = !!label;
+            continueButton.text(label).toggle(continueVisible);
+            if (!continueVisible && last === continueButton[0]) {
+                last = sourceButton[0];
+                if (lampa.Activity.active().activity === self.activity &&
+                    (lampa.Controller.enabled() || {}).name === 'content' && (!lampa.Player.opened || !lampa.Player.opened())) {
+                    lampa.Controller.collectionFocus(last,root);
+                }
+            }
+            progressRows.forEach(function (entry) {
+                var row = entry.row;
+                var record = history.records.get(episodeKey(row.season,row.episode));
+                var road = timelineFor(movie,row.season,row.episode,record && record.road);
+                entry.progress.empty();
+                if (!road) return;
+                lampa.Timeline.render(road).css({position:'relative',margin:'.45em 0',width:'100%'}).appendTo(entry.progress);
+                if (lampa.Timeline.details) lampa.Timeline.details(road,'Просмотрено · ').appendTo(entry.progress);
+            });
+        }
+        function continueWatching() {
+            refreshHistory();
+            if (!continueVisible) return;
+            var latest = history.latest, complete = latest.road.percent >= 100, filename = timelineFilename();
+            var season = seasons.find(function (item) { return +item.number === latest.season; });
+            function stillCurrent() {
+                var current = history.latest;
+                return filename === timelineFilename() && current && current.season === latest.season &&
+                    current.episode === latest.episode && (current.road.percent >= 100) === complete;
+            }
+            function unavailable() {
+                lampa.Noty.show('У этого источника нет нужной серии. Выберите другой источник.');
+                chooseSource();
+            }
+            function play(rows,row) {
+                if (row) playSeason(rows.filter(function (item) { return item.season === row.season; }),row);
+                else unavailable();
+            }
+            if (!season) { unavailable(); return; }
+            function openEpisode(rows) {
+                if (!stillCurrent()) return;
+                if (!complete) {
+                    play(rows,rows.find(function (row) { return +row.episode === latest.episode; }));
+                    return;
+                }
+                var next = upcomingEpisode(latest,rows);
+                if (seasonHasMoreEpisodes(latest) && (!next || +next.episode !== latest.episode+1)) {
+                    unavailable();
+                    return;
+                }
+                if (next) { play(rows,next); return; }
+                var nextSeason = followingSeason(latest.season);
+                if (!nextSeason) { lampa.Noty.show('Следующая серия пока недоступна'); return; }
+                showSeason(nextSeason,function (nextRows) {
+                    if (!stillCurrent()) return;
+                    play(nextRows,nextRows.slice().sort(function (a,b) { return a.episode-b.episode; })[0]);
+                });
+            }
+            if (selectedSeason === season && shownRows.length) openEpisode(shownRows);
+            else showSeason(season,openEpisode);
+        }
+        function accountChanged(event) {
+            if (event.name !== 'account' && event.name !== 'account_use') return;
+            var filename = timelineFilename();
+            if (filename === historyFilename) return;
+            historyFilename = filename;
+            if (lampa.Timeline && lampa.Timeline.filename && lampa.Timeline.read) lampa.Timeline.read();
+            else refreshHistory();
         }
         function paintEpisode(item,row) {
             var ep = (seasonInfo[row.season] || {})[row.episode] || {};
@@ -2180,20 +2467,21 @@
             var selectedUrl = last && $.contains(list[0],last) ? $(last).data('o4-url') : null;
             var previousIndex = selectedUrl != null ? list.children('.o4-row').index(last) : -1;
             list.empty();
-            tag(list,'o4-history','');
-            refreshHistory();
+            shownRows = rows;
+            progressRows = [];
             var visibleSeasons = new Set();
             rows.forEach(function (row) {
                 var item = control(list,'o4-row','',function () {
                     if (row.episode != null) playSeason(rows.filter(function (r) { return r.season === row.season; }),row);
                     else row.action();
                 });
-                var episode = row.episode != null, id = episode ? row.season+'x'+row.episode : row.id;
+                var episode = row.episode != null, id = episode ? episodeKey(row.season,row.episode) : row.id;
                 if (id) {
                     item.data('o4-url',id);
                     if (id === selectedUrl) last = item[0];
                 }
                 if (episode) {
+                    rememberEpisode(row.season,row.episode);
                     item.addClass('o4-episode').data('o4-episode',row);
                     var frame = $('<div class="o4-frame"></div>').appendTo(item);
                     $('<img alt="" loading="lazy">').on('error',function () {
@@ -2209,20 +2497,24 @@
                     tag(copy,'o4-episode-summary','');
                     paintEpisode(item,row);
                 }
-                var road = timelineFor(movie,row.season,row.episode);
-                if (road) {
-                    lampa.Timeline.render(road).css({position:'relative',margin:'.45em 0',width:'100%'}).appendTo(copy);
-                    if (lampa.Timeline.details) lampa.Timeline.details(road,'Просмотрено · ').appendTo(copy);
-                }
+                progressRows.push({row:row,progress:tag(copy,'o4-progress','')});
                 tag(copy,'o4-detail',row.subtitle);
             });
-            if (openingList && rows.length) last = list.children('.o4-row')[0];
-            else if (previousIndex >= 0 && rows.length && last.parentNode !== list[0]) {
-                last = list.children('.o4-row')[Math.min(previousIndex,rows.length-1)];
-            }
             visibleSeasons.forEach(loadEpisodeInfo);
             if (!rows.length) {
                 tag(list,'o4-empty',notice || 'У источника нет доступного видео для этой карточки.');
+            }
+            refreshHistory();
+            if (openingList && visibleSeasons.size) {
+                var latest = history.latest;
+                var watchedIndex = latest ? rows.findIndex(function (row) {
+                    return row.episode != null && +row.season === latest.season && +row.episode === latest.episode;
+                }) : -1;
+                last = list.children('.o4-row')[Math.max(0,watchedIndex)];
+            } else if (openingList && rows.length && last !== continueButton[0]) {
+                last = !last && continueVisible ? continueButton[0] : list.children('.o4-row')[0];
+            } else if (previousIndex >= 0 && rows.length && last.parentNode !== list[0]) {
+                last = list.children('.o4-row')[Math.min(previousIndex,rows.length-1)];
             }
             if ((lampa.Controller.enabled() || {}).name === 'content') focus();
         }
@@ -2246,16 +2538,12 @@
         var preferred = source, displayed = false;
         function showLoading() {
             list.empty();
-            tag(list,'o4-film-loading','Проверяем доступность видео…').attr('role','status');
-        }
-        function sourceReady(key) {
-            var found = verified[key];
-            return found && (!found.more || found.ready);
+            tag(list,'o4-film-loading',film ? 'Загружаем варианты просмотра…' : 'Проверяем доступность видео…').attr('role','status');
         }
         function displaySource(key) {
             source = key;
             displayed = true;
-            ++seasonRevision; seasons = []; seasonButton.hide();
+            ++seasonRevision; seasons = []; selectedSeason = null; shownRows = []; progressRows = []; seasonButton.hide();
             sourceButton.text('Источник · ' + withQuality(sources[key],verified[key].quality()));
             queryButton.text('Поиск · ' + query);
             list.empty(); tag(list,'o4-empty','Поиск видео…');
@@ -2265,6 +2553,7 @@
                     var grouped = new Map();
                     found.rows.forEach(function (row) {
                         if (row.season == null || row.episode == null) return;
+                        rememberEpisode(row.season,row.episode);
                         if (!grouped.has(row.season)) grouped.set(row.season,[]);
                         grouped.get(row.season).push(row);
                     });
@@ -2273,6 +2562,7 @@
                     });
                 }
                 if (found && found.media && found.media.seasons) seasons = found.media.seasons.map(function (s) {
+                    s.episodes.forEach(function (ep) { rememberEpisode(+s.number,+ep.episode); });
                     return {number:+s.number,label:'Сезон '+s.number,load:function (loaded) {
                         loaded(s.episodes.slice().sort(function (a,b) { return +a.episode - +b.episode; }).map(function (ep) {
                             var label = 'Серия '+ep.episode, code = 'S'+s.number+':E'+ep.episode;
@@ -2295,8 +2585,8 @@
                     }};
                 });
                 if (seasons.length) {
-                    var latest = lampa.Storage.get(historyKey,{}) || {};
-                    showSeason(seasons.filter(function (s) { return s.number === latest.season; })[0] || seasons[0]);
+                    var latest = watchHistory(movie,knownEpisodes).latest;
+                    showSeason(seasons.find(function (s) { return latest && +s.number === latest.season; }) || seasons[0]);
                     return;
                 }
                 var rows = rowsFor(found);
@@ -2305,37 +2595,17 @@
             done(verified[key]);
         }
         function enrichSource(key,found) {
-            function update() {
-                if (!alive) return;
-                refreshSourceLabel(key);
-                if (key === 'z01') return;
-                if (!minutes && found.minutes && found.minutes()) { minutes = found.minutes(); renderMovieMeta(); }
-                if (!found.rows || isSeries(movie)) return;
-                if (!found.rows.length) {
-                    delete verified[key];
-                    refreshSourceLabel(key);
-                    if (source === key) displayed = false;
-                    pump();
-                    return;
-                }
-                pump();
-                if (source !== key || !displayed) return;
-                sourceButton.text('Источник · '+withQuality(sources[key],found.quality()));
-                var rows = rowsFor(found);
-                if (list.find('.o4-row').length !== rows.length) draw(rows);
-            }
+            if (!minutes && found.minutes && found.minutes()) { minutes = found.minutes(); renderMovieMeta(); }
             if (found.probeQuality) found.probeQuality(function (finished) {
                 if (!alive) return;
                 found.probeDone = finished;
                 refreshSourceLabel(key);
             });
-            if (found.more) found.more(update);
-            else update();
         }
         function pump() {
             if (!alive) return;
             if (!displayed) {
-                var key = sourceReady(preferred) && preferred;
+                var key = verified[preferred] && preferred;
                 if (key) displaySource(key);
                 else if (checked[preferred] && !verified[preferred]) {
                     displayed = true;
@@ -2346,7 +2616,11 @@
         }
         function startCheck(key) {
             var ticket = ++checkRevision;
-            function current() { return alive && ticket === checkRevision; }
+            var result;
+            function current() {
+                return alive && (ticket === checkRevision ||
+                    film && preferred === key && result && verified[key] === result);
+            }
             inFlight = true;
             delete checked[key];
             delete verified[key];
@@ -2354,14 +2628,14 @@
                 if (!current()) return;
                 inFlight = false;
                 checked[key] = true;
-                if (found) verified[key] = found;
-                if (!found) qualityCache(movie,key,0);
+                if (found) verified[key] = result = found;
+                if (!found) qualityCache(movie,key,0,film);
                 else if (key !== 'hdhub' && found.quality())
-                    qualityCache(movie,key,qualityLabel(found.quality())+(isSeries(movie) ? ' · по проверенной серии' : ''));
+                    qualityCache(movie,key,qualityLabel(found.quality())+(isSeries(movie) ? ' · по проверенной серии' : ''),film);
                 refreshSourceLabel(key);
                 pump();
                 if (found) enrichSource(key,found);
-            },true,current);
+            },true,current,film);
         }
         this.create = function () {
             if (!$('#open4k-list-style').length) $('<style id="open4k-list-style"></style>').text(
@@ -2377,7 +2651,11 @@
                 '.o4-episode-number{position:absolute;bottom:.45em;left:.55em;padding:.2em .48em;border-radius:.3em;background:rgba(0,0,0,.78);font-size:.82em;font-weight:bold}'+
                 '.o4-episode-summary{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:.3em;font-size:.91em;line-height:1.3;opacity:.84}'
             ).appendTo('head');
-            if (lampa.Timeline && lampa.Timeline.listener) lampa.Timeline.listener.follow('update',refreshHistory);
+            if (lampa.Timeline && lampa.Timeline.listener) {
+                lampa.Timeline.listener.follow('update',refreshHistory);
+                lampa.Timeline.listener.follow('read',refreshHistory);
+            }
+            if (lampa.Storage.listener) lampa.Storage.listener.follow('change',accountChanged);
             if (!$('#open4k-history-style').length) $('<style id="open4k-history-style"></style>')
                 .text('.o4-row .o4-copy{flex:1;min-width:0}.o4-copy .time-line-details{font-size:.9em}').appendTo('head');
             if (!$('#open4k-film-loader').length) $('<style id="open4k-film-loader"></style>').text(
@@ -2388,6 +2666,7 @@
             ).appendTo('head');
             this.activity.loader(false); this.activity.toggle();
             sourceButton.text('Источник · '+sources[preferred]); queryButton.text('Поиск · '+query);
+            refreshHistory();
             showLoading();
             startCheck(preferred);
             return root;
@@ -2399,7 +2678,22 @@
         this.pause = this.stop = function () {};
         this.destroy = function () {
             alive = false;
-            if (lampa.Timeline && lampa.Timeline.listener) lampa.Timeline.listener.remove('update',refreshHistory);
+            if (film) {
+                closeRequests(film.playback);
+                closeRequests(film);
+                film.catalog.clear();
+                film.catalogPending.clear();
+                film.hubCatalog.clear();
+                film.hubPending.clear();
+                film.quality = Object.create(null);
+                film.playback = null;
+                verified = Object.create(null);
+            }
+            if (lampa.Timeline && lampa.Timeline.listener) {
+                lampa.Timeline.listener.remove('update',refreshHistory);
+                lampa.Timeline.listener.remove('read',refreshHistory);
+            }
+            if (lampa.Storage.listener) lampa.Storage.listener.remove('change',accountChanged);
             root.remove();
         };
     }
@@ -2492,6 +2786,7 @@
         window.$('<div class="full-start__button selector open4k-card-button">' + icon + '<span>' +
             'Смотреть · ' + menuTitle + '</span></div>')
             .on('hover:focus', function () {
+                if (!isSeries(movie) && lampa.Component && lampa.Activity) return;
                 if (Date.now()-warmedAt < 30000) return;
                 warmedAt = Date.now();
                 var search = queryString(catalogQuery(movie));
