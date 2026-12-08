@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('c145b0b91b2f7a7ea258de1d50490220f3e4f5980fbb31d6fe8ef11fa0ec28a3'));
+}('e832c632088a79d266c6d5350a0257a0709e332e1eb56aa19515d927e672ea58'));
 
 (function () {
     'use strict';
@@ -1891,6 +1891,11 @@
                         var embedded = media.audioTracks;
                         var info = playback.open4kHubAudio;
                         if (!currentUrl(media.getAttribute('src')) || !embedded || !info || embedded.length !== info.length) return;
+                        var requested = playback.open4kHubTrack;
+                        if (embedded[requested]) {
+                            embedded[requested].enabled = true;
+                            return;
+                        }
                         var active = Array.prototype.findIndex.call(embedded,function (track) { return track.enabled; });
                         if (active >= 0 && hubAudioSupport(media,info[active]) !== false) return;
                         var supported = info.findIndex(function (track) { return hubAudioSupport(media,track) === true; });
@@ -1903,7 +1908,8 @@
         }
         if (!hubBrowserAdapter) return null;
         var index = 0;
-        return {title:cardTitle(movie),url:file.urls[index],launch_player:'lampa',open4kHubFile:true,open4kHubAudio:file.tracks,
+        return {title:cardTitle(movie),url:file.urls[index],launch_player:'lampa',open4kHubFile:true,
+            open4kHubAudio:file.tracks,open4kHubTrack:file.track,
             error:function (active,next) {
                 if (index+1 < file.urls.length) {
                     active.url = file.urls[++index];
@@ -2105,8 +2111,20 @@
                         return {codec:Object.keys(hubAudioCodecs).find(function (key) { return hubAudioCodecs[key][0] === audio; })};
                     });
                     var known = tracks.length ? tracks : guesses;
-                    var unavailable = known.length && known.every(function (track) { return hubAudioSupport(video,track) === false; });
-                    if (!unavailable) { launch(file,season,episode,transition); return; }
+                    var defaultTrack = tracks.find(function (track) { return track.default; }) || tracks[0];
+                    var unavailable = known.length && (known.every(function (track) { return hubAudioSupport(video,track) === false; }) ||
+                        defaultTrack && !video.audioTracks && hubAudioSupport(video,defaultTrack) === false);
+                    if (!unavailable) {
+                        if (video.audioTracks && tracks.length > 1 && !(transition && transition.current)) {
+                            lampa.Select.show({title:'Звуковые дорожки 4KHDHub',items:tracks.map(function (track,index) {
+                                return {title:hubTrackName(track,index),index:index,supported:hubAudioSupport(video,track) !== false};
+                            }).filter(function (row) { return row.supported; }),onSelect:function (row) {
+                                lampa.Controller.toggle('content');
+                                if (valid()) launch(Object.assign({},file,{track:row.index}),season,episode,transition);
+                            },onBack:function () { lampa.Controller.toggle('content'); }});
+                        } else launch(file,season,episode,transition);
+                        return;
+                    }
                     var choices = [
                         {title:'Скопировать ссылку для внешнего плеера',action:function () {
                             if (!window.navigator || !window.navigator.clipboard) {
@@ -2132,6 +2150,9 @@
                     }});
                     tracks.forEach(function (track,index) {
                         choices.push({title:hubTrackName(track,index),subtitle:'Доступна во внешнем плеере'});
+                    });
+                    if (!tracks.length) file.languages.forEach(function (language) {
+                        choices.push({title:language,subtitle:'Язык указан в каталоге релиза'});
                     });
                     lampa.Select.show({title:'Звук 4KHDHub · нужен внешний плеер',items:choices,
                         onSelect:function (row) {
