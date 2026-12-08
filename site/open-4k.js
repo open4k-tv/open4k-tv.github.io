@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('8d6ec8d07453a45a20ad5192bf7e489c9979e7130a21085e27cbb700abd81887'));
+}('51c24b29943805705971419339fc3c6201a40b37e9be5367ce13b6ae9e0de7cb'));
 
 (function () {
     'use strict';
@@ -161,10 +161,12 @@
         scope.requests.clear();
     }
 
-    function readResponse(url, timeout, read, done, body, scope) {
+    function readResponse(url, timeout, read, done, body, scope, limitBytes) {
         if (scope && scope.closed) return;
-        var request = new XMLHttpRequest();
+        var request = new XMLHttpRequest(), finished = false;
         function finish(value,reason) {
+            if (finished) return;
+            finished = true;
             if (scope) {
                 scope.requests.delete(request);
                 if (scope.closed) return;
@@ -177,7 +179,8 @@
             request.onload = function () {
                 var result = '';
                 try {
-                    if (request.status >= 200 && request.status < 300) result = read(request);
+                    if (request.status >= 200 && request.status < 300 &&
+                        (!limitBytes || request.responseText.length <= limitBytes)) result = read(request);
                 } catch (error) {
                     // Invalid provider responses count as an unavailable source.
                 }
@@ -185,6 +188,12 @@
             };
             request.onerror = request.ontimeout = function () { finish(''); };
             request.onabort = function () { finish('', 'abort'); };
+            if (limitBytes) request.onprogress = function (event) {
+                if (event.loaded <= limitBytes && (!event.lengthComputable || event.total <= limitBytes)) return;
+                request.onabort = null;
+                request.abort();
+                finish('');
+            };
             if (scope) scope.requests.add(request);
             request.send(body || null);
         } catch (error) {
@@ -698,7 +707,8 @@
                                 }
                                 return match;
                             });
-                            verify(result);
+                            if (film && film.previewOnly) ready(result);
+                            else verify(result);
                         }
                     },null,film);
                 } else verify(result);
@@ -996,6 +1006,64 @@
         }
         function labelOf(item) { return item.translate || item.name || item.title || title; }
         var duration = 0;
+        function rememberQuality(item,tier) {
+            if (!tier) return;
+            ratings[item.url] = tier;
+            peak = Math.max(peak,tier);
+            if (film) {
+                var id = key+'|'+item.url;
+                if (!film.voiceTiers.has(id) && film.voiceTiers.size >= 128) {
+                    film.voiceTiers.delete(film.voiceTiers.keys().next().value);
+                }
+                film.voiceTiers.set(id,tier);
+            }
+        }
+        function advertisedQuality(item) {
+            return Object.keys(item.quality || {}).reduce(function (best,label) {
+                if (!mediaUrl(item.quality[label])) return best;
+                if (/^4k$/i.test(label)) return Math.max(best,2160);
+                var match = /^(\d{3,4})p$/i.exec(label);
+                return match ? Math.max(best,+match[1]) : best;
+            },0);
+        }
+        function readVoiceQuality(item,scope,valid,done) {
+            function report(tier) {
+                if (!valid()) return;
+                rememberQuality(item,tier);
+                done();
+            }
+            function inspect(media) {
+                if (!valid()) return;
+                if (!media || media.method !== 'play' || !mediaUrl(media.url)) { report(0); return; }
+                var declared = advertisedQuality(media);
+                if (declared) { report(declared); return; }
+                readResponse(media.url,4000,function (r) {
+                    if (!/^\s*#EXTM3U\b/.test(r.responseText)) return 0;
+                    var best = 0;
+                    r.responseText.replace(/^#EXT-X-STREAM-INF:[^\r\n]*\bRESOLUTION=(\d+)x(\d+)/gm,function (line,w,h) {
+                        best = Math.max(best,qualityTier(+w,+h));
+                        return line;
+                    });
+                    return best;
+                },report,null,scope,262144);
+            }
+            if (!valid()) return;
+            var declared = advertisedQuality(item) || film.voiceTiers.get(key+'|'+item.url);
+            if (declared) report(declared);
+            else if (item.method === 'play') inspect(item);
+            else readResponse(apiUrl(item.url),4000,function (r) { return JSON.parse(r.responseText); },inspect,null,scope);
+        }
+        function loadVoiceQualities(items,done) {
+            var scope = film.voiceProbe = {requests:new Set()};
+            function valid() { return !scope.closed && current(); }
+            function finish() {
+                if (scope.closed) return;
+                closeRequests(scope);
+                if (current()) done();
+            }
+            scope.timer = window.setTimeout(finish,8500);
+            checkAll(items,function (item,next) { readVoiceQuality(item,scope,valid,next); },finish);
+        }
         function checkItem(item,cb,valid) {
             valid = valid || current;
             if (!valid()) return;
@@ -1084,8 +1152,14 @@
                     else unavailable();
                 }
                 function resolve(item) {
-                    qualities(item,caption || choice.label,choice.item.vast,valid,function (video) {
-                        if (playback) window.clearTimeout(playback.timer);
+                    qualities(item,caption || choice.label,choice.item.vast,valid,function (video,variants) {
+                        if (playback) {
+                            window.clearTimeout(playback.timer);
+                            rememberQuality(choice.item,variants.reduce(function (best,variant) {
+                                return Math.max(best,qualityTier(variant.w,variant.h));
+                            },0));
+                            film.qualityChanged(key,peak);
+                        }
                         if (!work) {
                             active = index;
                             if (choices.length > 1) video.voiceovers = tracks();
@@ -1099,7 +1173,7 @@
                         active = index;
                         mark(active);
                         lampa.PlayerPanel.listener.send('quality',{url:url,name:video.quality && video.quality[size] ? size : ''});
-                    },failed,ratings[choice.item.url],ratedUrls[choice.item.url],playback);
+                    },failed,playback ? undefined : ratings[choice.item.url],ratedUrls[choice.item.url],playback);
                 }
                 if (playback) {
                     if (!valid()) return;
@@ -1241,12 +1315,17 @@
                 var found = {title:sourceName,rows:rows,quality:function () { return peak; },minutes:function () { return duration; }};
                 if (quick) {
                     found.checkOnSelection = true;
-                    found.preview = function (valid,next) { previewPage(data,valid,next); };
+                    found.preview = function (valid,next) {
+                        if (!film) { previewPage(data,valid,next); return; }
+                        var sample = candidates[0];
+                        if (sample) readVoiceQuality(sample,film,valid,next); else next();
+                    };
                 }
                 cb(found);
             }
-            if (verify && !quick) {
-                var candidates = (data && Array.isArray(data.data) ? data.data : []).filter(playable);
+            var candidates = (data && Array.isArray(data.data) ? data.data : []).filter(playable);
+            if (film && !film.previewOnly && candidates.length) loadVoiceQualities(candidates,finishMovie);
+            else if (verify && !quick) {
                 checkAll(candidates,checkItem,finishMovie);
             }
             else finishMovie();
@@ -1300,7 +1379,11 @@
                 return item && (item.method === 'play' ? mediaUrl(item.url) : apiUrl(item.url));
             }).map(function (item) {
                 var label = item.translate || item.name || item.title || title;
-                return {id:item.url,title:label,tier:ratings[item.url],subtitle:[sourceName,qualityLabel(ratings[item.url]),item.year].filter(Boolean).join(' · '),action:function () {
+                return {id:item.url,title:label,tier:ratings[item.url],get subtitle() {
+                    var quality = qualityLabel(ratings[item.url]);
+                    if (film) quality = quality ? 'до '+quality : 'Качество не указано';
+                    return [sourceName,quality,item.year].filter(Boolean).join(' · ');
+                },action:function () {
                     if (playable(item)) {
                         var index = choices.map(function (c) { return c.item; }).indexOf(item);
                         playVoices(choices,index); return;
@@ -2103,7 +2186,7 @@
         var self = this, $ = window.$, movie = options.movie || {};
         var film = isSeries(movie) ? null : {
             requests:new Set(),catalog:new Map(),catalogPending:new Map(),hubCatalog:new Map(),hubPending:new Map(),
-            quality:Object.create(null)
+            quality:Object.create(null),voiceTiers:new Map(),qualityChanged:refreshFilmQuality
         };
         var title = cardTitle(movie), original = movie.original_title || movie.original_name || '';
         var year = String(movie.release_date || movie.first_air_date || '').slice(0, 4);
@@ -2191,16 +2274,39 @@
             if (key === source && displayed && verified[key])
                 sourceButton.text('Источник · '+withQuality(sources[key],verified[key].quality()));
         }
+        function refreshFilmQuality(key,tier) {
+            if (tier) qualityCache(movie,key,qualityLabel(tier),film);
+            refreshSourceLabel(key);
+            if (key === source) progressRows.forEach(function (entry) {
+                entry.detail.text(entry.row.subtitle);
+            });
+        }
         function chooseSource() {
             var revision = ++menuRevision;
-            function valid() { return alive && revision === menuRevision && !(lampa.Player.opened && lampa.Player.opened()); }
-            function closeMenu() { ++menuRevision; previewKey = null; }
-            var remaining = film ? [] : ['hdhub'].concat(order.filter(function (key) { return key !== 'hdhub'; }))
+            var preview;
+            if (film) {
+                closeRequests(film.menuProbe);
+                preview = film.menuProbe = {
+                    requests:new Set(),previewOnly:true,quality:film.quality,voiceTiers:film.voiceTiers,
+                    catalog:film.catalog,catalogPending:new Map(),hubCatalog:film.hubCatalog,hubPending:new Map()
+                };
+            }
+            function valid() {
+                return alive && revision === menuRevision && !(preview && (preview.closed || inFlight)) &&
+                    !(lampa.Player.opened && lampa.Player.opened());
+            }
+            function closeMenu() {
+                ++menuRevision; previewKey = null;
+                closeRequests(preview);
+            }
+            var remaining = ['hdhub'].concat(order.filter(function (key) { return key !== 'hdhub'; }))
                 .filter(function (key) {
-                    return key !== 'z01' && key !== 'eneyida' && qualityCache(movie,key) === undefined;
+                    if (key === 'z01' || key === 'eneyida' || film && (key === 'archive' || key === source)) return false;
+                    return qualityCache(movie,key,undefined,film) === undefined;
                 });
             function previewNext() {
-                if (!valid() || !remaining.length) return;
+                if (!valid()) return;
+                if (!remaining.length) { closeRequests(preview); return; }
                 var key = remaining.shift();
                 previewKey = key;
                 refreshSourceLabel(key);
@@ -2208,7 +2314,13 @@
                     if (!valid()) return;
                     function record(sample) {
                         if (!valid()) return;
-                        if (key === 'hdhub' && Array.isArray(sample) && !sample.length) {
+                        if (film) {
+                            var filmTier = found && found.quality();
+                            if (filmTier && (found.preview || key !== 'hdhub'))
+                                qualityCache(movie,key,qualityLabel(filmTier)+(found.preview ? ' · по одной озвучке' : ''),film);
+                            else if (!qualityCache(movie,key,undefined,film))
+                                qualityCache(movie,key,found ? 'Качество не указано' : 'Проверить источник',film);
+                        } else if (key === 'hdhub' && Array.isArray(sample) && !sample.length) {
                             qualityCache(movie,key,'Для первой серии релизы не найдены');
                         } else if (key !== 'hdhub' || !qualityCache(movie,key)) {
                             var tier = found && found.quality();
@@ -2222,14 +2334,17 @@
                     else record();
                 }
                 if (verified[key]) finish(verified[key]);
-                else availableSource(key,movie,sources[key],valid,finish,true,valid);
+                else availableSource(key,movie,sources[key],valid,finish,true,valid,preview);
             }
             drawer('Источник', order.map(function (key) {
                 return {title:sources[key],subtitle:qualityStatus(key),key:key,selected:key === source,
                     onDraw:function (item) { sourceLabels[key] = item.find('.selectbox-item__subtitle'); refreshSourceLabel(key); }};
             }), function (row) {
                 if (film && verified[row.key] && row.key !== 'z01') {
-                    if (source !== row.key) closeRequests(film.playback);
+                    if (source !== row.key) {
+                        closeRequests(film.playback);
+                        closeRequests(film.voiceProbe);
+                    }
                     preferred = row.key;
                     ++checkRevision;
                     inFlight = false;
@@ -2246,7 +2361,14 @@
                 showLoading();
                 startCheck(row.key);
             },closeMenu);
-            if (!film) window.setTimeout(previewNext,250);
+            if (preview && remaining.length) preview.timer = window.setTimeout(function () {
+                closeRequests(preview);
+                if (revision !== menuRevision || !previewKey) return;
+                var key = previewKey;
+                previewKey = null;
+                refreshSourceLabel(key);
+            },14000);
+            window.setTimeout(previewNext,250);
         }
         var sourceButton = control(tools,'o4-chip','',chooseSource);
         var seasons = [], selectedSeason, seasonRevision = 0;
@@ -2497,8 +2619,7 @@
                     tag(copy,'o4-episode-summary','');
                     paintEpisode(item,row);
                 }
-                progressRows.push({row:row,progress:tag(copy,'o4-progress','')});
-                tag(copy,'o4-detail',row.subtitle);
+                progressRows.push({row:row,progress:tag(copy,'o4-progress',''),detail:tag(copy,'o4-detail',row.subtitle)});
             });
             visibleSeasons.forEach(loadEpisodeInfo);
             if (!rows.length) {
@@ -2616,6 +2737,7 @@
         }
         function startCheck(key) {
             var ticket = ++checkRevision;
+            if (film) closeRequests(film.voiceProbe);
             var result;
             function current() {
                 return alive && (ticket === checkRevision ||
@@ -2680,11 +2802,14 @@
             alive = false;
             if (film) {
                 closeRequests(film.playback);
+                closeRequests(film.voiceProbe);
+                closeRequests(film.menuProbe);
                 closeRequests(film);
                 film.catalog.clear();
                 film.catalogPending.clear();
                 film.hubCatalog.clear();
                 film.hubPending.clear();
+                film.voiceTiers.clear();
                 film.quality = Object.create(null);
                 film.playback = null;
                 verified = Object.create(null);
