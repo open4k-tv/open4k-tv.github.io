@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('d9c4427b012885b8d54e05d60f7b15d49ed7243991294fad1d8b340bea69b0bd'));
+}('a563e016be0b87f83cded5acfa3dd67713a1c3b0ae1e81bb2401dc04c4d08b30'));
 
 (function () {
     'use strict';
@@ -2690,7 +2690,8 @@
         })) { done(null); return; }
         var series = isSeries(movie), title = cardTitle(movie);
         var year = String(movie.release_date || movie.first_air_date || '').slice(0,4);
-        var names = Array.from(new Set([title,movie.original_title || movie.original_name].filter(Boolean)));
+        var translated = /^[a-z0-9][a-z0-9 '’.!?+-]*:\s*([а-яё].*)$/i.exec(title);
+        var names = Array.from(new Set([translated && translated[1],title,movie.original_title || movie.original_name].filter(Boolean)));
         if (!names.length || !/^\d{4}$/.test(year)) { done(null); return; }
         var api = 'https://aniliberty.top/api/v1/', release;
         function read(path,accept) {
@@ -2873,7 +2874,7 @@
                 checkedMedia:film.checkedMedia,checkingMedia:film.checkingMedia
             } : {requests:new Set()};
             var priority = film ? ['lordfilm','hdhub','cdnvideohub'] : ['lordfilm','cdnvideohub','hdhub'];
-            priority = priority.concat(['hdvb','collaps','veoveo','eneyida']);
+            priority = priority.concat(['uaflix','aniliberty','hdvb','collaps','veoveo','eneyida']);
             if (archiveSample(movie)) priority.push('archive');
             var keys = priority.filter(function (key) {
                 return sourceAvailability[key] !== true && (retry || sourceAvailability[key] === undefined);
