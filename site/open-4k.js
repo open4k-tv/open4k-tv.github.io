@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('2668778d4eb5fe904f75fd73344e1de8b226d7c991abe467adc6b9db50e92fb9'));
+}('75d142f7ca53a97ceb26097ac3186bfbb1c8eb2504238ea6c0765de9c2ae3d9f'));
 
 (function () {
     'use strict';
@@ -122,6 +122,15 @@
         eneyida:'Eneyida',uaflix:'UAFlix',klonua:'KlonUA',aniliberty:'AniLiberty',archive:'Internet Archive (тест)',z01:'Z01'};
 
     function onDemandSource(key) { return key === 'vibix' || key === 'videodb'; }
+    function vibixPublisher(value) { return /^[1-9]\d{0,14}$/.test(value) ? String(value) : ''; }
+    function lampacOrigin(value) {
+        try {
+            var url = new URL(value);
+            if (url.protocol === 'https:' && url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password)
+                return url.origin;
+        } catch (error) {}
+        return '';
+    }
 
     var vixCatalog, vixLoadedAt = 0, vixWaiting = [];
 
@@ -921,13 +930,21 @@
         // The published Z01 client lists regional servers. Use HTTPS for requests from Lampa.
         return /^https?:\/\/((?:s1\.)?z01\.online)(\/[^\s<>"'#\\]*)$/i.exec(value || '');
     }
-    function readZ01(url,done,card,valid,timeout,playback,accept,diagnose) {
-        var address = z01Address(url);
+    function gatewayAddress(value,custom) {
+        if (!custom) return z01Address(value);
+        try {
+            var url = new URL(value,custom);
+            if (url.origin === custom && !url.username && !url.password && !url.hash) return [url.href,url.host,url.pathname+url.search];
+        } catch (error) {}
+        return null;
+    }
+    function readGateway(url,done,card,valid,timeout,playback,accept,diagnose,custom) {
+        var address = gatewayAddress(url,custom);
         var provider = address && /^\/lite\/([a-z0-9]+)(?:\/|\?)/.exec(address[2]);
         if (!provider) { done(null,diagnose ? 'неподдерживаемый адрес запроса' : undefined); return; }
         provider = provider[1];
         var preferred = card.hosts[provider] || 'https://'+address[1].toLowerCase();
-        var hosts = [preferred,preferred === z01Host ? z01Reserve : z01Host];
+        var hosts = custom ? [custom] : [preferred,preferred === z01Host ? z01Reserve : z01Host];
         var deadline = Date.now()+timeout, temporary, previous, failures = [];
         function fail(data,reason) {
             if (diagnose && failures.length) done(null,failures.join(' · '),reason);
@@ -943,7 +960,7 @@
                 if (card.closed || !valid()) return;
                 var restricted = status === 401 || status === 403 || status === 429 || data && (data.rch || data.accsdb);
                 if (!restricted && accept(data)) {
-                    card.hosts[provider] = host;
+                    if (!custom) card.hosts[provider] = host;
                     done(data); return;
                 }
                 if (diagnose) {
@@ -1004,8 +1021,9 @@
     }
     var checkedMedia = new Map(), checkingMedia = new Map(), manifestCache = new Map();
     function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,film,legacyOnly,routeCard) {
-        var base = z01Host+'/lite/'+key;
         var routes = !legacyOnly && routeCard;
+        var custom = routes && key === 'videodb' && lampacOrigin(lampa.Storage.get('open4k_videodb_gateway',''));
+        var base = (custom || z01Host)+'/lite/'+key;
         var mediaScope = film || routes, manifests = routes ? routes.manifests : manifestCache;
         var title = cardTitle(movie), query = catalogQuery(movie);
         sourceName = sourceName || names[key] || key;
@@ -1020,9 +1038,9 @@
         function read(url,callback,valid) {
             valid = valid || current;
             if (routes) {
-                var address = z01Address(url);
+                var address = gatewayAddress(url,custom);
                 var ownCatalog = manual && address && new RegExp('^/lite/'+key+'[/?]').test(address[2]);
-                readZ01(url,callback,routes,valid,8000,null,function (data) {
+                readGateway(url,callback,routes,valid,8000,null,function (data) {
                     if (!data || !Array.isArray(data.data) || !data.data.length ||
                         (query.serial ? data.type === 'movie' : /^(season|episode)$/.test(data.type))) return false;
                     if (!ownCatalog) return true;
@@ -1032,7 +1050,7 @@
                         data.type === 'episode' && Array.isArray(data.voice) && data.voice.some(function (voice) {
                             return voice && !voice.active && apiUrl(voice.url) && supportedVoice(voice,voice.name);
                         });
-                },ownCatalog);
+                },ownCatalog,custom);
                 return;
             }
             readCatalog(url,function (data,reason) {
@@ -1044,7 +1062,7 @@
                 /^\d{1,20}$/.test(url.slice((videoHubApi+'video/').length))) return url;
             if (typeof url !== 'string') return '';
             if (routes) {
-                var match = z01Address(url), prefix = '/lite/'+key;
+                var match = gatewayAddress(url,custom), prefix = '/lite/'+key;
                 if (!match || match[2].indexOf(prefix) !== 0 || !/^[/?]/.test(match[2].slice(prefix.length))) return '';
                 url = 'https://'+match[1]+match[2];
             } else if (url.indexOf(base) !== 0 || !/^[/?]/.test(url.slice(base.length))) return '';
@@ -1054,6 +1072,10 @@
             if (typeof url !== 'string') return false;
             if (directPlaylist && videoHubFile(url)) return true;
             if (key === 'veoveo' && /^https:\/\/(?:api\.rstprgapipt\.com|[a-z0-9-]+\.mvapspdmpg\.com)\/[^\s\\<>"]+$/i.test(url)) return true;
+            if (custom) {
+                var address = /^https:\/\//.test(url) && gatewayAddress(url,custom);
+                return address && address[2].indexOf('/proxy/') === 0;
+            }
             var match = routes && /^https:\/\//.test(url) && z01Address(url);
             return match ? match[2].indexOf('/proxy/') === 0 : /^https:\/\/z01\.online\/proxy\/[^\s<>"]+$/.test(url);
         }
@@ -1106,8 +1128,8 @@
                 },null,scope,2097152);
                 return;
             }
-            if (routes) readZ01(url,callback,routes,function () { return (!timeout || current()) && (!scope || !scope.closed); },timeout || 8000,
-                timeout && scope,function (data) { return data && data.method === 'play' && mediaUrl(data.url); },manual);
+            if (routes) readGateway(url,callback,routes,function () { return (!timeout || current()) && (!scope || !scope.closed); },timeout || 8000,
+                timeout && scope,function (data) { return data && data.method === 'play' && mediaUrl(data.url); },manual,custom);
             else if (timeout) readResponse(url,timeout,function (r) { return JSON.parse(r.responseText); },callback,null,scope);
             else readCatalog(url,callback,scope);
         }
@@ -1727,19 +1749,23 @@
         var matchNeeded = (key === 'cdnvideohub' || key === 'veoveo') && !query.kinopoisk_id && query.year;
         var retryWithTitleId = (key === 'lordfilm' || manual) && !query.kinopoisk_id && !query.imdb_id && /^\d{4}$/.test(query.year);
         function matchCatalog(callback) {
-            read('https://z01.online/lite/hdvb'+search,function (catalog,reason) {
+            read((custom || z01Host)+'/lite/hdvb'+search,function (catalog,reason) {
                 var rows = catalog && catalog.type === 'similar' && Array.isArray(catalog.data) ? catalog.data : [];
                 var matches = rows.filter(function (row) {
                     return row && String(row.year) === query.year && [title,movie.original_title,movie.original_name].some(function (name) {
                         return name && String(row.title).trim().toLowerCase() === name.trim().toLowerCase();
-                    }) && (routes ? /^https?:\/\/(?:s1\.)?z01\.online\/lite\/hdvb\?/.test(row.url) :
-                        /^https:\/\/z01\.online\/lite\/hdvb\?/.test(row.url));
+                    }) && hdvbMatchUrl(row.url);
                 });
                 if (matches.length !== 1) { callback(null,reason); return; }
-                var ids = new URL(matches[0].url).searchParams.getAll('kinopoisk_id');
+                var ids = new URL(matches[0].url,custom || z01Host).searchParams.getAll('kinopoisk_id');
                 if (ids.length !== 1 || !/^[1-9]\d{0,9}$/.test(ids[0])) { callback(null); return; }
                 read(base+search+'&kinopoisk_id='+ids[0],callback);
             });
+        }
+        function hdvbMatchUrl(url) {
+            if (!routes) return /^https:\/\/z01\.online\/lite\/hdvb\?/.test(url);
+            var address = gatewayAddress(url,custom);
+            return address && address[2].indexOf('/lite/hdvb?') === 0;
         }
         function parseCatalog(data,reason,callback) {
             resultFor(data,function (found,cause) { callback(found,cause || reason); });
@@ -2965,11 +2991,46 @@
             });
         },current);
     }
+    function vibixSource(movie,publisher,current,done) {
+        if (!lampa.Modal || !lampa.Modal.open || !window.$) { done(null,'Клиент Lampa не поддерживает встроенный плеер.'); return; }
+        var host = 'https://open4k-tv.github.io', revision = 0;
+        function open() {
+            var ticket = ++revision;
+            resolveMovieIds(movie,function (ids) {
+                if (!current() || ticket !== revision) return;
+                var match = /^(kp|imdb)\/(tt\d{7,12}|[1-9]\d{0,9})$/.exec(ids[0] || '');
+                if (!match) { lampa.Noty.show('Vibix нужен ID Кинопоиска или IMDb для этой карточки.'); return; }
+                var url = host+'/vibix-player.html'+queryString({publisher:publisher,type:match[1],id:match[2]});
+                var frame = document.createElement('iframe');
+                frame.title = 'Vibix · '+cardTitle(movie);
+                frame.style.cssText = 'display:block;width:100%;height:72vh;border:0;background:#000';
+                frame.setAttribute('allow','autoplay; fullscreen');
+                frame.setAttribute('allowfullscreen','');
+                var sameOrigin = window.location && window.location.origin === host;
+                frame.setAttribute('sandbox','allow-scripts allow-presentation'+(sameOrigin ? '' : ' allow-same-origin'));
+                function close() {
+                    frame.removeAttribute('src');
+                    lampa.Modal.close();
+                    lampa.Controller.toggle('content');
+                }
+                lampa.Modal.open({title:frame.title,html:window.$(frame),size:'full',mask:false,onBack:close,
+                    buttons:[{name:'Закрыть',onSelect:close}]});
+                frame.src = url;
+            });
+        }
+        done({checkOnSelection:true,quality:function () { return 0; },rows:[{
+            title:'Открыть плеер Vibix',subtitle:isSeries(movie) ? 'Сезон, серия и озвучка в плеере' : 'Озвучка и качество в плеере',action:open
+        }]});
+    }
     function availableSource(key,movie,label,current,done,quick,screenOpen,film,previewOnly,routeCard) {
         if (key === 'z01') { done(z01Source(movie,current)); return; }
         if (key === 'hdhub') { hdHubSource(movie,current,done,film); return; }
         if (key === 'eneyida' || key === 'uaflix' || key === 'klonua') { ukrainianSource(key,movie,current,done,film); return; }
         if (key === 'aniliberty') { aniLibertySource(movie,current,done,film); return; }
+        if (key === 'vibix') {
+            var publisher = vibixPublisher(lampa.Storage.get('open4k_vibix_publisher',''));
+            if (publisher) { vibixSource(movie,publisher,current,done); return; }
+        }
         if (key === 'archive') {
             var sample = archiveSample(movie);
             if (sample) archiveSource(movie,sample,current,function (result) {
@@ -3203,7 +3264,9 @@
                     choices.push({title:'Доступных источников пока нет',noenter:true,separator:true});
                 choices.push({title:'Повторить поиск источников',retry:true});
             }
+            if (lampa.Input && lampa.Input.edit) choices.push({title:'Подключения Vibix и VideoDB',connections:true});
             drawer('Источник',choices,function (row) {
+                if (row.connections) { chooseConnection(); return; }
                 if (row.retry) {
                     if (!verified[source]) switchSource(source);
                     warmSourceQualities(true);
@@ -3221,6 +3284,41 @@
             sourceMenuOpen = true;
             menuFocus = null;
             drawSourceMenu();
+        }
+        function chooseConnection() {
+            var options = [
+                {key:'vibix',storage:'open4k_vibix_publisher',title:'Vibix · ID издателя',parse:vibixPublisher,error:'Введите числовой ID издателя из кабинета Vibix.'},
+                {key:'videodb',storage:'open4k_videodb_gateway',title:'VideoDB · адрес Lampac',parse:lampacOrigin,error:'Введите HTTPS-адрес сервера Lampac без пути и параметров.'}
+            ];
+            options.forEach(function (option) {
+                option.value = lampa.Storage.get(option.storage,'');
+                option.subtitle = option.value || 'Через Z01';
+            });
+            drawer('Подключения',options,function (option) {
+                var cancelled = false;
+                var keyboard = lampa.Input.edit({title:option.title,value:option.value,free:true,nosave:true,nomic:true},function (input) {
+                    window.setTimeout(function () {
+                        if (!alive) return;
+                        lampa.Controller.toggle('content');
+                        if (cancelled) return;
+                        var text = String(input || '').trim(), value = option.parse(text);
+                        if (text && !value) { lampa.Noty.show(option.error); return; }
+                        if (value === option.value) return;
+                        lampa.Storage.set(option.storage,value);
+                        var previous = verified[option.key];
+                        if (previous && previous.cancelPlayback) previous.cancelPlayback();
+                        delete verified[option.key];
+                        delete checked[option.key];
+                        delete routeCard.hosts[option.key];
+                        if (source === option.key) {
+                            inFlight = false;
+                            userSelectedSource = true;
+                            switchSource(option.key);
+                        }
+                    },0);
+                });
+                if (keyboard && keyboard.listener) keyboard.listener.follow('back',function () { cancelled = true; });
+            });
         }
         var sourceButton = control(tools,'o4-chip','',chooseSource);
         var seasons = [], selectedSeason, seasonRevision = 0;
