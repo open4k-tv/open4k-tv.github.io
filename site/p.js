@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('34d5491ec033d4b402d1dcf5f041a4e5d4fc4b80bfd50f2c148774896e76c365'));
+}('04e0e053b0a2b5ae98724fa3021f9a28261366bea365211c14dab67c088eb99b'));
 
 (function () {
     'use strict';
@@ -111,6 +111,7 @@
 
     var collapsMirrors = ['https://api.nextembed.ws/embed/', 'https://api.kinogram.best/embed/'];
     var z01Host = 'https://z01.online', z01Reserve = 'https://s1.z01.online';
+    var lordFilmReserves = ['https://s2.z01.online','https://s3.z01.online'], lordFilmReserveTime = 4000;
     var cardRequest = 0;
 
     var menuTitle = 'Открытое 4K';
@@ -166,14 +167,14 @@
     function readResponse(url, timeout, read, done, body, scope, limitBytes) {
         if (scope && scope.closed) return;
         var request = new XMLHttpRequest(), finished = false;
-        function finish(value,reason) {
+        function finish(value,reason,detail) {
             if (finished) return;
             finished = true;
             if (scope) {
                 scope.requests.delete(request);
                 if (scope.closed) return;
             }
-            done(value,reason,request.status);
+            done(value,reason,request.status,detail);
         }
         try {
             request.open(body ? 'POST' : 'GET', url, true);
@@ -183,24 +184,25 @@
                     finish('',request.status === 404 || request.status === 410 ? undefined : 'temporary');
                     return;
                 }
-                if (limitBytes && request.responseText.length > limitBytes) { finish(''); return; }
+                if (limitBytes && request.responseText.length > limitBytes) { finish('',undefined,'size'); return; }
                 var result;
                 try { result = read(request); }
-                catch (error) { finish('','temporary'); return; }
+                catch (error) { finish('','temporary','format'); return; }
                 finish(result);
             };
-            request.onerror = request.ontimeout = function () { finish('','temporary'); };
+            request.onerror = function () { finish('','temporary','network'); };
+            request.ontimeout = function () { finish('','temporary','timeout'); };
             request.onabort = function () { finish('', 'abort'); };
             if (limitBytes) request.onprogress = function (event) {
                 if (event.loaded <= limitBytes && (!event.lengthComputable || event.total <= limitBytes)) return;
                 request.onabort = null;
                 request.abort();
-                finish('');
+                finish('',undefined,'size');
             };
             if (scope) scope.requests.add(request);
             request.send(body || null);
         } catch (error) {
-            finish('','temporary');
+            finish('','temporary','network');
         }
     }
 
@@ -899,45 +901,63 @@
         var cache = scope ? scope.catalog : catalogCache;
         var pending = scope ? scope.catalogPending : catalogPending;
         var cached = cache.get(url);
-        if (cached && cached.until > Date.now()) { done(cached.data); return; }
+        if (cached && cached.until > Date.now()) { done(cached.data,undefined,cached.status); return; }
         if (pending.has(url)) { pending.get(url).push(done); return; }
         pending.set(url,[done]);
-        readResponse(url,timeout || 10000,function (r) { return JSON.parse(r.responseText); },function (data,reason,status) {
+        readResponse(url,timeout || 10000,function (r) { return JSON.parse(r.responseText); },function (data,reason,status,detail) {
             if (data && (data.method === 'play' || Array.isArray(data.data) && data.data.length)) {
                 cache.delete(url);
                 if (cache.size >= (scope ? 24 : 128)) cache.delete(cache.keys().next().value);
-                cache.set(url,{data:data,until:Date.now()+30000});
+                cache.set(url,{data:data,until:Date.now()+30000,status:status});
             }
             var callbacks = pending.get(url);
             pending.delete(url);
-            callbacks.forEach(function (fn) { fn(data,reason,status); });
+            callbacks.forEach(function (fn) { fn(data,reason,status,detail); });
         },null,scope);
     }
-    function z01Address(value) {
+    function z01Address(value,lordFilm) {
         // The published Z01 client lists regional servers. Use HTTPS for requests from Lampa.
-        return /^https?:\/\/((?:s1\.)?z01\.online)(\/[^\s<>"'#\\]*)$/i.exec(value || '');
+        var address = /^https?:\/\/((?:s[1-3]\.)?z01\.online)(\/[^\s<>"'#\\]*)$/i.exec(value || '');
+        return address && (lordFilm || !/^s[23]\./i.test(address[1])) ? address : null;
     }
-    function readZ01(url,done,card,valid,timeout,playback,accept) {
-        var address = z01Address(url);
+    function z01Attempt(host,data,status,detail,accepted) {
+        var outcome = data && (data.accsdb ? 'требуется авторизация' : data.rch ? 'требуется RCH' : '');
+        if (!outcome) outcome = detail === 'timeout' ? 'тайм-аут' : detail === 'network' ? 'нет ответа' :
+            detail === 'format' ? 'неверный формат' : detail === 'size' ? 'ответ слишком большой' :
+                status >= 200 && status < 300 ? (accepted ? 'ответ получен' : 'нет подходящих данных') : '';
+        return host.replace(/^https:\/\//,'')+' — '+[status ? 'HTTP '+status : '',outcome].filter(Boolean).join(', ');
+    }
+    function readZ01(url,done,card,valid,timeout,playback,accept,includeLordFilmReserves) {
+        var address = z01Address(url,true);
         var provider = address && /^\/lite\/([a-z0-9]+)(?:\/|\?)/.exec(address[2]);
-        if (!provider) { done(null); return; }
+        if (!provider || provider[1] !== 'lordfilm' && /^s[23]\./i.test(address[1])) { done(null); return; }
         provider = provider[1];
         var preferred = card.hosts[provider] || 'https://'+address[1].toLowerCase();
+        var extra = provider === 'lordfilm' && includeLordFilmReserves;
         var hosts = [preferred,preferred === z01Host ? z01Reserve : z01Host];
-        var deadline = Date.now()+timeout, temporary, previous;
+        if (extra) hosts = [preferred,z01Host,z01Reserve].concat(lordFilmReserves).filter(function (host,index,list) {
+            return list.indexOf(host) === index;
+        });
+        var deadline = Date.now()+timeout+(extra ? lordFilmReserveTime : 0), temporary, previous;
+        var attempts = provider === 'lordfilm' ? [] : undefined;
         function next() {
             if (card.closed || !valid()) return;
             var budget = deadline-Date.now();
-            if (!hosts.length || budget <= 0) { done(previous,temporary); return; }
+            if (!hosts.length || budget <= 0) { done(previous,temporary,attempts); return; }
             var host = hosts.shift(), target = host+address[2];
-            var limit = hosts.length ? Math.max(1,Math.floor(budget/2)) : budget;
-            function received(data,reason,status) {
+            var limit = hosts.length ? (extra ? Math.min(budget,Math.floor((host === z01Host || host === z01Reserve ? timeout : lordFilmReserveTime)/2)) :
+                Math.max(1,Math.floor(budget/2))) : budget;
+            function received(data,reason,status,detail) {
                 if (card.closed || !valid()) return;
-                if (status === 401 || status === 403) { done(data,'access'); return; }
-                if (status === 429 || data && (data.rch || data.accsdb)) { done(data,reason); return; }
-                if (accept(data)) {
+                var accepted = accept(data);
+                if (attempts && reason !== 'abort') attempts.push(z01Attempt(host,data,status,detail,accepted));
+                if (reason === 'abort') { done(data,reason,attempts); return; }
+                if (status === 401 || status === 403) { done(data,'access',attempts); return; }
+                if (status === 429) { done(data,attempts ? 'rate' : reason,attempts); return; }
+                if (data && (data.rch || data.accsdb)) { done(data,reason,attempts); return; }
+                if (accepted) {
                     card.hosts[provider] = host;
-                    done(data); return;
+                    done(data,undefined,attempts); return;
                 }
                 previous = data || previous;
                 temporary = temporary || reason;
@@ -986,9 +1006,11 @@
         media.src = url;
     }
     var checkedMedia = new Map(), checkingMedia = new Map(), manifestCache = new Map();
-    function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,film,legacyOnly,routeCard) {
+    function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,film,legacyOnly,routeCard,foreground) {
         var base = z01Host+'/lite/'+key;
-        var routes = !legacyOnly && routeCard;
+        var lordFilm = key === 'lordfilm';
+        var routes = !legacyOnly && routeCard && (routeCard.web || lordFilm) ? routeCard : null;
+        var useExtraReserves = lordFilm && routes && foreground;
         var mediaScope = film || routes, manifests = routes ? routes.manifests : manifestCache;
         var title = cardTitle(movie), query = catalogQuery(movie);
         sourceName = sourceName || names[key] || key;
@@ -999,17 +1021,27 @@
             closeRequests(pendingPlayback);
             pendingPlayback = null;
         }
-        function read(url,callback,valid) {
+        function diagnostic(message,attempts) {
+            return message+(attempts && attempts.length ? ' '+attempts.join(' · ')+'.' : '');
+        }
+        function readLocalCatalog(url,callback,scope) {
+            readCatalog(url,function (data,reason,status,detail) {
+                if (lordFilm && status === 429) reason = 'rate';
+                callback(data,reason,lordFilm && reason !== 'abort' ?
+                    [z01Attempt(z01Host,data,status,detail,!!data)] : undefined);
+            },scope);
+        }
+        function read(url,callback,valid,background) {
             valid = valid || current;
             if (routes) {
                 readZ01(url,callback,routes,valid,8000,null,function (data) {
                     return data && Array.isArray(data.data) && data.data.length &&
                         (query.serial ? data.type !== 'movie' : !/^(season|episode)$/.test(data.type));
-                });
+                },useExtraReserves && !background);
                 return;
             }
-            readCatalog(url,function (data,reason) {
-                if (valid()) callback(data,reason);
+            readLocalCatalog(url,function (data,reason,attempts) {
+                if (valid()) callback(data,reason,attempts);
             },film);
         }
         function apiUrl(url) {
@@ -1017,7 +1049,7 @@
                 /^\d{1,20}$/.test(url.slice((videoHubApi+'video/').length))) return url;
             if (typeof url !== 'string') return '';
             if (routes) {
-                var match = z01Address(url), prefix = '/lite/'+key;
+                var match = z01Address(url,lordFilm), prefix = '/lite/'+key;
                 if (!match || match[2].indexOf(prefix) !== 0 || !/^[/?]/.test(match[2].slice(prefix.length))) return '';
                 url = 'https://'+match[1]+match[2];
             } else if (url.indexOf(base) !== 0 || !/^[/?]/.test(url.slice(base.length))) return '';
@@ -1027,7 +1059,8 @@
             if (typeof url !== 'string') return false;
             if (directPlaylist && videoHubFile(url)) return true;
             if (key === 'veoveo' && /^https:\/\/(?:api\.rstprgapipt\.com|[a-z0-9-]+\.mvapspdmpg\.com)\/[^\s\\<>"]+$/i.test(url)) return true;
-            var match = routes && /^https:\/\//.test(url) && z01Address(url);
+            var match = /^https:\/\//.test(url) && (routes || lordFilm) && z01Address(url,lordFilm && routes);
+            if (match && lordFilm && /^\/lite\/lordfilm\/video\.(?:m3u8|mpd)(?:\?|$)/.test(match[2])) return true;
             return match ? match[2].indexOf('/proxy/') === 0 : /^https:\/\/z01\.online\/proxy\/[^\s<>"]+$/.test(url);
         }
         function unavailable() { lampa.Noty.show('Источник не вернул доступное видео'); }
@@ -1080,9 +1113,12 @@
                 return;
             }
             if (routes) readZ01(url,callback,routes,function () { return (!timeout || current()) && (!scope || !scope.closed); },timeout || 8000,
-                timeout && scope,function (data) { return data && data.method === 'play' && mediaUrl(data.url); });
-            else if (timeout) readResponse(url,timeout,function (r) { return JSON.parse(r.responseText); },callback,null,scope);
-            else readCatalog(url,callback,scope);
+                timeout && scope,function (data) { return data && data.method === 'play' && mediaUrl(data.url); },useExtraReserves && !!timeout);
+            else if (timeout) readResponse(url,timeout,function (r) { return JSON.parse(r.responseText); },function (data,reason,status,detail) {
+                callback(data,reason,lordFilm && reason !== 'abort' ?
+                    [z01Attempt(z01Host,data,status,detail,data && data.method === 'play' && mediaUrl(data.url))] : undefined);
+            },null,scope);
+            else readLocalCatalog(url,callback,scope);
         }
         function qualities(item,label,vast,valid,ready,failed,limit,preferredUrl,scope,metadataOnly) {
             if (!valid()) return;
@@ -1111,6 +1147,11 @@
                 Object.keys(item.quality).sort(function (a,b) { return parseInt(b,10)-parseInt(a,10); }).forEach(function (label) {
                     add(0,parseInt(label,10),item.quality[label]);
                 });
+                deliver(variants,false);
+                return;
+            }
+            if (lordFilm && /\.mpd(?:\?|$)/.test(item.url)) {
+                add(0,0,item.url,item.url);
                 deliver(variants,false);
                 return;
             }
@@ -1295,6 +1336,7 @@
         }
         function playVoices(choices,initial,caption,transition,loadingVoices) {
             var active = initial, revision = 0, work, resume, request = ++playRequest;
+            var videoAttempts;
             function tracks() {
                 return choices.map(function (v,i) {
                     return {get name() { return withQuality(String(v.label).replace(/[<>]/g,''),ratings[v.item.url]); },ignore_translate:true,selected:i === active,
@@ -1328,9 +1370,10 @@
                             !transition || (!transition.current || transition.current()) &&
                             (!transition.selectionCurrent || transition.selectionCurrent()));
                 }
-                function failed(reason) {
+                function failed(reason,attempts) {
                     if (!valid()) return;
                     playbackFailure = playbackFailure || reason;
+                    if (lordFilm && attempts && attempts.length) videoAttempts = attempts;
                     if (playback) window.clearTimeout(playback.timer);
                     if (!work && caption && index+1 < choices.length && (!playback || index < initial+2)) {
                         select(index+1,playbackFailure);
@@ -1346,9 +1389,10 @@
                         return;
                     }
                     if (playback) closeRequests(playback);
-                    var message = playbackFailure === 'temporary' ?
+                    var message = playbackFailure === 'temporary' || playbackFailure === 'rate' ?
                         sourceName+' временно не отдаёт видео. Попробуйте позже.' :
                         playbackFailure === 'access' ? sourceName+' отказал в доступе к этому видео.' : sourceName+' не вернул ссылку на видео.';
+                    if (lordFilm) message = diagnostic(message,videoAttempts);
                     if (!work && transition && transition.failed) transition.failed(message);
                     else lampa.Noty.show(message);
                 }
@@ -1356,11 +1400,12 @@
                 function recover(activeWork,reload) {
                     if (retried || index !== active || !valid() || work !== activeWork || activeWork.error !== recover) return;
                     retried = true;
-                    playback.timer = window.setTimeout(failed,12000);
+                    playback.timer = window.setTimeout(failed,12000+(useExtraReserves ? lordFilmReserveTime : 0));
                     var selectedQuality = Object.keys(activeWork.quality || {}).find(function (name) {
                         return activeWork.quality[name] === activeWork.url;
                     });
-                    function refresh(item) {
+                    function refresh(item,reason,attempts) {
+                        if (lordFilm && (!item || item.method !== 'play' || !mediaUrl(item.url))) { failed(reason,attempts); return; }
                         qualities(item,choice.label,choice.item.vast,valid,function (video) {
                             window.clearTimeout(playback.timer);
                             activeWork.url = video.quality && video.quality[selectedQuality] || video.url;
@@ -1372,12 +1417,13 @@
                     if (choice.item.method === 'call') readItem(choice.item,refresh,playback,7000);
                     else refresh(choice.item);
                 }
-                function resolve(item,reason) {
+                function resolve(item,reason,attempts) {
                     if (!valid()) return;
-                    if (!item || item.method !== 'play' || !mediaUrl(item.url)) { failed(reason); return; }
+                    if (!item || item.method !== 'play' || !mediaUrl(item.url)) { failed(reason,attempts); return; }
                     var label = caption || choice.label;
                     function launch(video,variants) {
                         if (!valid()) return;
+                        videoAttempts = null;
                         if (playback) window.clearTimeout(playback.timer);
                         if (film && playback) {
                             rememberQuality(choice.item,variants.reduce(function (best,variant) {
@@ -1414,7 +1460,7 @@
                         if (!video) {
                             // The resolver already supplied a permitted URL. Reading a manifest or
                             // HTTP range for quality metadata must not be a condition for playback.
-                            var hls = item.hls === true || item.quality && item.quality.auto === item.url && !/\.mp4\b/i.test(item.url);
+                            var hls = item.hls === true || item.quality && item.quality.auto === item.url && !/\.(?:mp4|mpd)\b/i.test(item.url);
                             video = {title:title+' · '+label,url:hls ? hlsUrl(item.url) : item.url,
                                 launch_player:key === 'cdnvideohub' && film ? undefined : 'lampa',vast:item.vast || choice.item.vast};
                             variants = [];
@@ -1431,7 +1477,7 @@
                     playback.timer = window.setTimeout(function () {
                         if (valid()) failed('temporary');
                         else closeRequests(playback);
-                    },timeout+100);
+                    },timeout+100+(useExtraReserves ? lordFilmReserveTime : 0));
                     if (choice.item.method === 'play') resolve(choice.item);
                     else readItem(choice.item,resolve,playback,timeout);
                     return;
@@ -1499,7 +1545,7 @@
                     remaining--;
                     Object.keys(groups).forEach(function (id) { var g = groups[id]; if (g.append) g.append(g.voices,remaining > 0); });
                     if (!remaining) finish(); else worker();
-                });
+                },undefined,true);
             }
             if (!remaining) finish();
             else {
@@ -1518,8 +1564,10 @@
                         [title,query.original_title].some(function (name) { return name && String(row.title).trim().toLowerCase() === name.trim().toLowerCase(); });
                 });
                 if (matches.length !== 1) { cb(null); return; }
-                read(apiUrl(matches[0].url),function (child,reason) {
-                    if (child && child.type !== 'similar') resultFor(child,cb); else cb(null,reason);
+                read(apiUrl(matches[0].url),function (child,reason,attempts) {
+                    if (child && child.type !== 'similar') resultFor(child,function (result,cause,nestedAttempts) {
+                        cb(result,cause || reason,nestedAttempts || attempts);
+                    }); else cb(null,reason,attempts);
                 });
                 return;
             }
@@ -1531,12 +1579,16 @@
                     return {number:Number(number),label:labelOf(s),load:function (loaded,stillHere) {
                         if (seasonPages[s.url]) { episodeRows(seasonPages[s.url],loaded,stillHere); return; }
                         function load(retried) {
-                            read(apiUrl(s.url),function (page,reason) {
+                            read(apiUrl(s.url),function (page,reason,attempts) {
                                 if (stillHere && !stillHere()) return;
-                                if (reason === 'access') { loaded([],sourceName+' отказал в доступе к этому сезону.'); return; }
-                                if (reason === 'temporary') {
-                                    if (!routes && !retried && /^(cdnvideohub|lordfilm)$/.test(key)) load(true);
-                                    else loaded([],sourceName+' временно не отвечает. Выберите этот сезон ещё раз, чтобы повторить загрузку.');
+                                if (reason === 'access') { loaded([],diagnostic(sourceName+' отказал в доступе к этому сезону.',attempts)); return; }
+                                if (reason === 'temporary' || reason === 'rate') {
+                                    if (reason !== 'rate' && !routes && !retried && /^(cdnvideohub|lordfilm)$/.test(key)) load(true);
+                                    else loaded([],diagnostic(sourceName+' временно не отвечает. Выберите этот сезон ещё раз, чтобы повторить загрузку.',attempts));
+                                    return;
+                                }
+                                if (lordFilm && (!page || page.rch || page.accsdb || !Array.isArray(page.data) || !page.data.length)) {
+                                    loaded([],diagnostic(sourceName+' не вернул список серий этого сезона.',attempts));
                                     return;
                                 }
                                 episodeRows(page || {},loaded,stillHere);
@@ -1698,7 +1750,7 @@
             });
         }
         function parseCatalog(data,reason,callback) {
-            resultFor(data,function (found,cause) { callback(found,cause || reason); });
+            resultFor(data,function (found,cause,attempts) { callback(found,cause || reason,attempts); });
         }
         function tryDirectVideoHub(ids,legacy) {
             if (!current()) return;
@@ -1743,16 +1795,29 @@
                     onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,film,true,routeCard);
                 });
             });
-        } else if (retryWithTitleId) {
-            read(base+search,function (data,reason) {
-                if (reason === 'abort' || reason === 'access') { done(null,reason); return; }
-                parseCatalog(data,reason,function (found,cause) {
-                    if (cause === 'abort' || found && (found.notice || found.seasons || found.rows && found.rows.length)) {
-                        done(found,cause);
+        } else if (lordFilm) {
+            function report(found,reason,attempts) {
+                if (reason === 'abort') { done(null,reason); return; }
+                if (found && found.notice) found.notice = diagnostic(sourceName+'. '+found.notice,attempts);
+                var message = reason === 'temporary' || reason === 'rate' ? sourceName+' временно не отвечает при загрузке каталога.' :
+                    reason === 'access' ? sourceName+' отказал в доступе к каталогу.' :
+                        sourceName+' не вернул варианты просмотра для этой карточки.';
+                if (found) done(found,reason);
+                else done(null,reason,diagnostic(message,attempts));
+            }
+            read(base+search,function (data,reason,attempts) {
+                if (reason === 'abort' || reason === 'access' || reason === 'rate') { report(null,reason,attempts); return; }
+                parseCatalog(data,reason,function (found,cause,nestedAttempts) {
+                    attempts = nestedAttempts || attempts;
+                    if (!retryWithTitleId || cause === 'abort' || cause === 'access' || cause === 'rate' ||
+                        found && (found.notice || found.seasons || found.rows && found.rows.length)) {
+                        report(found,cause,attempts);
                         return;
                     }
-                    matchCatalog(function (matched,matchReason) {
-                        parseCatalog(matched,matchReason || (!matched && cause),done);
+                    matchCatalog(function (matched,matchReason,retryAttempts) {
+                        parseCatalog(matched,retryAttempts ? matchReason : cause,function (result,finalReason,childAttempts) {
+                            report(result,finalReason,childAttempts || retryAttempts || attempts);
+                        });
                     });
                 });
             });
@@ -2933,9 +2998,9 @@
             return;
         }
         if (key !== 'collaps') {
-            onlineSource(key,movie,function (found,reason) {
-                done(found && (found.seasons || found.rows && found.rows.length) ? found : null,found && found.notice || reason);
-            },current,null,label,true,quick,screenOpen,film,false,routeCard);
+            onlineSource(key,movie,function (found,reason,notice) {
+                done(found && (found.seasons || found.rows && found.rows.length) ? found : null,found && found.notice || reason,notice);
+            },current,null,label,true,quick,screenOpen,film,false,routeCard,!previewOnly);
             return;
         }
         resolveMovieIds(movie,function (ids) {
@@ -2950,8 +3015,9 @@
             requests:new Set(),catalog:new Map(),catalogPending:new Map(),hubCatalog:new Map(),hubPending:new Map(),
             quality:Object.create(null),voiceTiers:new Map(),checkedMedia:new Map(),checkingMedia:new Map(),qualityChanged:refreshFilmQuality
         };
-        var routeCard = window.location && /^https?:\/\//i.test(window.location.origin || '') && {
-            requests:new Set(),catalog:new Map(),catalogPending:new Map(),hosts:Object.create(null),
+        var webRoutes = window.location && /^https?:\/\//i.test(window.location.origin || '');
+        var routeCard = (webRoutes || window.location && (window.location.href || window.location.origin === 'null')) && {
+            web:webRoutes,requests:new Set(),catalog:new Map(),catalogPending:new Map(),hosts:Object.create(null),
             checkedMedia:new Map(),checkingMedia:new Map(),manifests:new Map()
         };
         var title = cardTitle(movie), original = movie.original_title || movie.original_name || '';
@@ -3145,6 +3211,8 @@
                     selected:key === (menuFocus || source),
                     onDraw:function (item) { sourceLabels[key] = item.find('.selectbox-item__subtitle'); refreshSourceLabel(key); }};
             });
+            if (routeCard && sourceAvailability.lordfilm !== true)
+                choices.push({title:'Проверить LordFilm',subtitle:'Диагностика подключения',key:'lordfilm'});
             if (qualityWarm && !qualityWarm.closed) choices.push({title:'Проверяем источники…',noenter:true,separator:true});
             else {
                 if (!choices.some(function (row) { return !row.hide; }))
@@ -3567,13 +3635,14 @@
             delete checked[key];
             delete verified[key];
             function load(retried) {
-                availableSource(key,movie,sources[key],current,function (found,reason) {
+                availableSource(key,movie,sources[key],current,function (found,reason,notice) {
                     if (!current()) return;
-                    if (film && !routeCard && !found && reason === 'temporary' && !retried && /^(cdnvideohub|lordfilm)$/.test(key)) {
+                    var routed = key === 'lordfilm' ? routeCard : webRoutes;
+                    if (film && !routed && !found && reason === 'temporary' && !retried && /^(cdnvideohub|lordfilm)$/.test(key)) {
                         load(true); return;
                     }
                     inFlight = false;
-                    checked[key] = found ? true : reason === 'abort' ? 'temporary' : reason || true;
+                    checked[key] = found ? true : reason === 'abort' ? 'temporary' : notice || reason || true;
                     if (found) verified[key] = result = found;
                     if (key !== 'z01' && (!found || !found.preview)) updateSourceAvailability(key,!!found);
                     if (!found && !reason && !qualityCache(movie,key,undefined,film)) qualityCache(movie,key,0,film);
