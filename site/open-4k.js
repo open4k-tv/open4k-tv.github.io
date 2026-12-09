@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('b2c63e2ede74973e4f96ebf62f9038541e3354f72c56686e18cc35df16bc7721'));
+}('cb88df9f3abef3cfe6efd111e612b858b82c5504d2a4bbae0f5382985ca039d8'));
 
 (function () {
     'use strict';
@@ -921,8 +921,31 @@
         return typeof url === 'string' &&
             /^https:\/\/(?:[a-z0-9-]+\.)+(?:vkuser\.net|okcdn\.ru|vkvideo\.cloud|mycdn\.me)\/[^\s\\<>"#]+$/i.test(url);
     }
-    var videoHubFiles = {2160:'mpeg4kUrl',1440:'mpegQhdUrl',1080:'mpegFullHdUrl',720:'mpegHighUrl',
+    var videoHubFiles = {1080:'mpegFullHdUrl',720:'mpegHighUrl',
         480:'mpegMediumUrl',360:'mpegLowUrl',240:'mpegLowestUrl',144:'mpegTinyUrl'};
+    function measureDirectVideo(url,done,scope) {
+        var media = document.createElement('video'), finished = false;
+        var request = {abort:cleanup};
+        function cleanup() {
+            if (finished) return false;
+            finished = true;
+            window.clearTimeout(timer);
+            if (scope) scope.requests.delete(request);
+            media.onloadedmetadata = media.onerror = null;
+            media.removeAttribute('src');
+            media.load();
+            return true;
+        }
+        function finish(tier) { if (cleanup()) done(tier); }
+        var timer = window.setTimeout(function () { finish(0); },2400);
+        media.preload = 'metadata';
+        media.muted = true;
+        media.setAttribute('playsinline','');
+        media.onloadedmetadata = function () { finish(qualityTier(media.videoWidth,media.videoHeight)); };
+        media.onerror = function () { finish(0); };
+        if (scope) scope.requests.add(request);
+        media.src = url;
+    }
     var checkedMedia = new Map(), checkingMedia = new Map(), manifestCache = new Map();
     function onlineSource(key,movie,done,current,navigate,sourceName,verify,quick,screenOpen,film,legacyOnly) {
         var base = 'https://z01.online/lite/' + key;
@@ -967,13 +990,27 @@
                     readResponse(url+'?vt='+encodeURIComponent(page.vt),timeout || 4500,function (r) {
                         var data = JSON.parse(r.responseText);
                         if (!data || data.status && data.status !== 'STATUS_OK') return null;
-                        var files = data.sources || {}, quality = {}, best;
+                        return data.sources;
+                    },function (files,reason) {
+                        if (!files) { callback(null,reason); return; }
+                        var quality = {};
                         Object.keys(videoHubFiles).reverse().forEach(function (tier) {
                             var file = files[videoHubFiles[tier]];
-                            if (videoHubFile(file)) { quality[tier+'p'] = file; if (!best) best = file; }
+                            if (videoHubFile(file)) quality[tier+'p'] = file;
                         });
-                        return best ? {method:'play',url:best,quality:quality,directFile:true} : null;
-                    },callback,null,scope,262144);
+                        var high = [files.mpeg2kUrl,files.mpeg4kUrl,files.mpegQhdUrl].filter(function (file,i,all) {
+                            return videoHubFile(file) && all.indexOf(file) === i;
+                        }).slice(0,2);
+                        checkAll(high,function (file,next) {
+                            measureDirectVideo(file,function (tier) {
+                                if (tier && !quality[tier+'p']) quality[tier+'p'] = file;
+                                next();
+                            },scope);
+                        },function () {
+                            var best = Object.keys(quality).sort(function (a,b) { return parseInt(b,10)-parseInt(a,10); })[0];
+                            callback(best ? {method:'play',url:quality[best],quality:quality,directFile:true} : null,reason);
+                        });
+                    },null,scope,262144);
                 }
                 // Quality probes share only the in-flight playlist request. Playback gets a new token.
                 var probe = scope && (scope === film || film && scope === film.voiceProbe);
@@ -1014,7 +1051,7 @@
                     open4kDirectFile:directFile || undefined, vast:item.vast || vast},usable);
             }
             if (directFile) {
-                Object.keys(item.quality).forEach(function (label) {
+                Object.keys(item.quality).sort(function (a,b) { return parseInt(b,10)-parseInt(a,10); }).forEach(function (label) {
                     add(0,parseInt(label,10),item.quality[label]);
                 });
                 deliver(variants,false);
