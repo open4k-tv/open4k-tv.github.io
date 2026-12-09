@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('a563e016be0b87f83cded5acfa3dd67713a1c3b0ae1e81bb2401dc04c4d08b30'));
+}('1905ae6a2b3443583d33caf3658cfff49c403bbbc22f0abb652d008bb5040da3'));
 
 (function () {
     'use strict';
@@ -117,7 +117,7 @@
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>';
     var names = {collaps:'Collaps',lordfilm:'LordFilm',hdvb:'HDVB',hdhub:'4KHDHub',cdnvideohub:'VideoHUB',veoveo:'VeoVeo',
-        eneyida:'Eneyida',uaflix:'UAFlix',aniliberty:'AniLiberty',archive:'Internet Archive (тест)',z01:'Z01'};
+        eneyida:'Eneyida',uaflix:'UAFlix',klonua:'KlonUA',aniliberty:'AniLiberty',archive:'Internet Archive (тест)',z01:'Z01'};
 
     var vixCatalog, vixLoadedAt = 0, vixWaiting = [];
 
@@ -481,13 +481,11 @@
         if (!latest && watched.length > 1) ambiguous = true;
         return {latest:latest,records:records,ambiguous:ambiguous};
     }
-    function startWatching(video,movie,season,episode,transition) {
+    function playbackTimeline(movie,season,episode) {
         var history = watchHistory(movie,[{season:season,episode:episode}]);
         var entry = history.records.get(episodeKey(season,episode));
         var timeline = timelineFor(movie,season,episode,entry && entry.road);
         if (timeline) {
-            video.card = movie;
-            video.timeline = timeline;
             var save = timeline.handler, filename = timelineFilename();
             var localKey = filename+'_'+historyKeyFor(movie);
             timeline.handler = function (percent,time,duration) {
@@ -501,6 +499,11 @@
                 save(percent,time,duration);
             };
         }
+        return timeline;
+    }
+    function startWatching(video,movie,season,episode,transition) {
+        var timeline = playbackTimeline(movie,season,episode);
+        if (timeline) { video.card = movie; video.timeline = timeline; }
         if (episode != null) { video.season = season; video.episode = episode; }
         if (transition) return transition.ready(video);
         lampa.Player.play(video);
@@ -2465,15 +2468,15 @@
         return String(value || '').toLowerCase().replace(/ё/g,'е')
             .replace(/[^a-z0-9а-яіїєґ\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g,' ').trim();
     }
-    function ukrainianMediaUrl(value,base,uaflix) {
+    function ukrainianMediaUrl(value,base,ashdi) {
         try {
             var url = new URL(value,base);
-            if (uaflix && /^https:\/\/(?:[a-z0-9-]+\.)*(?:ashdi\.vip|zetvideo\.net)\/[^\s<>"'\\]*\.m3u8(?:[?#][^\s<>"'\\]*)?$/i.test(url.href)) return url.href;
+            if (ashdi && /^https:\/\/(?:[a-z0-9-]+\.)*(?:ashdi\.vip|zetvideo\.net)\/[^\s<>"'\\]*\.m3u8(?:[?#][^\s<>"'\\]*)?$/i.test(url.href)) return url.href;
             if (/^https:\/\/s\d+\.hdvbua\.pro\/[^\s<>"'\\]*\.m3u8(?:[?#][^\s<>"'\\]*)?$/i.test(url.href)) return url.href;
         } catch (error) {}
         return '';
     }
-    function ukrainianFullHD(url,valid,done,film,uaflix) {
+    function ukrainianFullHD(url,valid,done,film,ashdi,embedded) {
         readResponse(url,6000,function (response) {
             var lines = response.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
             if (lines[0] !== '#EXTM3U') return [];
@@ -2483,7 +2486,7 @@
                 if (!/^#EXT-X-STREAM-INF:/.test(line) || /(?:^|,)AUDIO=/.test(line)) return;
                 var size = /\bRESOLUTION=(\d+)x(\d+)/.exec(line), next = lines[index+1];
                 var tier = size && qualityTier(+size[1],+size[2]);
-                var address = tier >= 1080 && next && next[0] !== '#' && ukrainianMediaUrl(next,response.responseURL || url,uaflix);
+                var address = tier >= 1080 && next && next[0] !== '#' && ukrainianMediaUrl(next,response.responseURL || url,ashdi);
                 if (address) levels.push({url:address,tier:tier});
             });
             return levels.sort(function (a,b) { return b.tier-a.tier; });
@@ -2491,18 +2494,90 @@
             if (!valid()) return;
             var selected;
             anyAvailable(levels || [],function (level,next) {
-                checkPlaylist(level.url,function (ok) {
+                function accept(ok) {
                     if (ok) selected = level;
                     next(ok);
-                },valid,1,null,film);
+                }
+                if (!embedded) { checkPlaylist(level.url,accept,valid,1,null,film); return; }
+                // ASHDI serves segments to its own player. Inspect the published rendition without requesting its segments.
+                readResponse(level.url,5000,function (response) {
+                    return /^#EXTM3U\s/.test(response.responseText) && /^#EXTINF:/m.test(response.responseText);
+                },accept,null,film,1048576);
             },function () { done(selected); },valid);
         },null,film);
     }
+    function playAshdiEmbed(player,title,movie,season,episode,voice) {
+        var url = new URL(player), origin = url.origin;
+        url.searchParams.set('autoplay','1');
+        url.searchParams.set('autonext','0');
+        if (season != null) url.searchParams.set('season',season);
+        if (episode != null) url.searchParams.set('episode',episode);
+        if (voice) url.searchParams.set('transl',voice);
+        var frame = document.createElement('iframe');
+        frame.title = title;
+        frame.setAttribute('allow','autoplay; fullscreen');
+        frame.setAttribute('allowfullscreen','');
+        frame.style.cssText = 'display:block;width:100%;height:72vh;border:0;background:#000';
+        var timeline = playbackTimeline(movie,season,episode), duration = 0, position = 0, saved = 0;
+        var started = false, seeked = false, ended = false;
+        var timer;
+        function command(api,value) { if (frame.contentWindow) frame.contentWindow.postMessage({api:api,set:value},origin); }
+        function save(end) {
+            if (ended || !timeline || !started || !duration || !position) return;
+            ended = !!end;
+            timeline.handler(end ? 100 : Math.min(99,Math.floor(position/duration*100)),Math.min(position,duration),duration);
+            saved = position;
+        }
+        function receive(event) {
+            if (event.source !== frame.contentWindow || event.origin !== origin) return;
+            var data = event.data;
+            if (typeof data === 'string') {
+                if (data.length > 200000) return;
+                try { data = JSON.parse(data); } catch (error) { return; }
+            }
+            if (!data || typeof data !== 'object') return;
+            var name = String(data.event || data.action || '').toLowerCase(), answer = Number(data.answer);
+            if (name === 'init' || name === 'ready') command('autonext',0);
+            if (name === 'play' || name === 'playing' && data.answer === true) {
+                started = true;
+                if (!seeked && timeline && timeline.time > 0 && timeline.percent < 100) command('seek',timeline.time);
+                seeked = true;
+            }
+            if (name === 'duration' && answer > 0 && answer <= 86400) duration = answer;
+            if (name === 'time' && answer >= 0 && answer <= 86400) position = answer;
+            if (name === 'end' || name === 'ended') save(true);
+            else if (name === 'pause' || Math.abs(position-saved) >= 10) save(false);
+            if (name === 'error') lampa.Noty.show('KlonUA не смог воспроизвести выбранное видео');
+        }
+        function stop() {
+            window.clearTimeout(timer);
+            window.removeEventListener('message',receive);
+            if (position !== saved) save(false);
+        }
+        function poll() {
+            if (!document.documentElement.contains(frame)) { stop(); return; }
+            command('time'); command('duration'); command('playing');
+            timer = window.setTimeout(poll,2000);
+        }
+        function close() {
+            stop();
+            lampa.Modal.close();
+            lampa.Controller.toggle('content');
+        }
+        window.addEventListener('message',receive);
+        lampa.Modal.open({title:title,html:window.$(frame),size:'full',mask:false,onBack:close,
+            buttons:[{name:'Закрыть',onSelect:close}]});
+        frame.src = url.href;
+        timer = window.setTimeout(poll,2000);
+    }
     function ukrainianSource(key,movie,current,done,film) {
+        var uaflix = key === 'uaflix', klon = key === 'klonua', ashdi = uaflix || klon;
+        var series = isSeries(movie);
+        if (klon && (!lampa.Modal || !lampa.Modal.open)) { done(null); return; }
         var template = document.createElement('template');
         if (!template.content) { done(null); return; }
-        var uaflix = key === 'uaflix', origin = uaflix ? 'https://uafix.net' : 'https://eneyida.tv', sourceName = names[key];
-        var title = cardTitle(movie), series = isSeries(movie), peak = 0;
+        var origin = {uaflix:'https://uafix.net',klonua:'https://klonua.com',eneyida:'https://eneyida.tv'}[key];
+        var sourceName = names[key], title = cardTitle(movie), peak = 0;
         var original = movie.original_title || movie.original_name || '';
         var year = String(movie.release_date || movie.first_air_date || '').slice(0,4);
         if (!title || !/^\d{4}$/.test(year)) { done(null); return; }
@@ -2512,7 +2587,7 @@
         }
         function voiceName(value) {
             var name = String(value || '').replace(/[<>]/g,'').trim();
-            return name && !/субтитр|ориг[іи]нал|англ[іи]|\b(?:eng|english|original|subtitles)\b/i.test(name) ? name : '';
+            return name && !/мов[аи] жестів|субтитр|ориг[іи]нал|англ[іи]|\b(?:eng|english|original|subtitles)\b/i.test(name) ? name : '';
         }
         function record(tier) {
             peak = Math.max(peak,tier);
@@ -2525,14 +2600,14 @@
                 if (!valid()) return;
                 if (file) { file.until = Date.now()+30000; entry.checked = file; }
                 done(file);
-            },film,uaflix);
+            },film,ashdi,klon);
         }
         function play(entries,season,episode,transition) {
             var ticket = ++request, chosen;
             function valid() { return ticket === request && current() && (!transition || !transition.current || transition.current()); }
             anyAvailable(entries,function (entry,next) {
                 verify(entry,valid,function (file) {
-                    if (file) chosen = {file:file,voice:entry.voice};
+                    if (file) chosen = {file:file,voice:entry.voice,embedVoice:entry.embedVoice};
                     next(!!file);
                 });
             },function (ok) {
@@ -2543,6 +2618,10 @@
                 }
                 record(chosen.file.tier);
                 var caption = title+(episode ? ' · S'+season+' E'+episode : '')+' · '+chosen.voice;
+                if (klon) {
+                    playAshdiEmbed(found.player,withQuality(caption,chosen.file.tier),movie,season,episode,chosen.embedVoice);
+                    return;
+                }
                 startWatching({title:withQuality(caption,chosen.file.tier),url:chosen.file.url,launch_player:'lampa'},movie,season,episode,transition);
             },valid);
         }
@@ -2556,15 +2635,35 @@
                 try { value = literal[1] == null ? literal[2].replace(/\\'/g,"'") : JSON.parse('"'+literal[1]+'"'); }
                 catch (error) { done(null); return; }
                 if (!series) {
-                    var stream = ukrainianMediaUrl(value,undefined,uaflix);
-                    if (!voice || !stream) { done(null); return; }
-                    var entry = {url:stream,voice:voice};
-                    verify(entry,current,function (file) {
-                        if (!file) { done(null); return; }
-                        record(file.tier);
-                        done({rows:[{id:stream,title:voice,tier:file.tier,subtitle:'Украинская озвучка',action:function () {
-                            play([entry]);
-                        }}],quality:function () { return peak; }});
+                    var stream = ukrainianMediaUrl(value,undefined,ashdi);
+                    var entries = stream && voice ? [{url:stream,voice:voice}] : [];
+                    if (klon && !stream) {
+                        var voices;
+                        try { voices = JSON.parse(value); } catch (error) { done(null); return; }
+                        if (Array.isArray(voices)) voices.forEach(function (item) {
+                            var address = item && ukrainianMediaUrl(item.file,undefined,true);
+                            var dub = item && voiceName(item.title);
+                            if (!address || !dub || entries.some(function (entry) { return entry.url === address; })) return;
+                            // Unnamed tracks carry their language in ASHDI's published file path.
+                            var embedVoice = item.title;
+                            if (/^не (?:визначено|вказано)$/i.test(dub)) {
+                                if (!/(?:^|[._\/-])ukr(?:[._\/-]|$)/i.test(new URL(address).pathname)) return;
+                                dub = 'Украинская озвучка';
+                                embedVoice = '';
+                            }
+                            entries.push({url:address,voice:dub,embedVoice:embedVoice});
+                        });
+                    }
+                    checkAll(entries,function (entry,next) {
+                        verify(entry,current,function () { next(); });
+                    },function () {
+                        var rows = entries.filter(function (entry) { return entry.checked; }).map(function (entry) {
+                            record(entry.checked.tier);
+                            return {id:entry.url,title:entry.voice,tier:entry.checked.tier,subtitle:'Украинская озвучка',action:function () {
+                                play([entry]);
+                            }};
+                        });
+                        done(rows.length ? {rows:rows,quality:function () { return peak; }} : null);
                     });
                     return;
                 }
@@ -2577,12 +2676,12 @@
                         if (!node || typeof node.title !== 'string') return;
                         var seasonName = /^(\d+)\s+сезон$/i.exec(node.title.trim()) || /^сезон\s+(\d+)$/i.exec(node.title.trim());
                         if (Array.isArray(node.folder)) {
-                            var dub = seasonName ? track : voiceName(node.title);
+                            var dub = seasonName ? track : voiceName(node.title) && node.title;
                             if (seasonName || dub) collect(node.folder,seasonName ? +seasonName[1] : season,dub);
                             return;
                         }
                         var episodeName = /^(\d+)\s+сер[іи][яії]/i.exec(node.title.trim()) || /^сер[іи][яії]\s+(\d+)/i.exec(node.title.trim());
-                        var number = episodeName && +episodeName[1], media = ukrainianMediaUrl(node.file,undefined,uaflix);
+                        var number = episodeName && +episodeName[1], media = ukrainianMediaUrl(node.file,undefined,ashdi);
                         if (!season || !number || !track || !media) return;
                         var key = season+':'+number;
                         var entry = episodes.get(key);
@@ -2590,7 +2689,8 @@
                             entry = {season:season,episode:number,files:[]};
                             episodes.set(key,entry);
                         }
-                        if (!entry.files.some(function (file) { return file.url === media; })) entry.files.push({url:media,voice:track});
+                        if (!entry.files.some(function (file) { return file.url === media; }))
+                            entry.files.push({url:media,voice:voiceName(track),embedVoice:track});
                     });
                 }
                 collect(playlist,0,voice);
@@ -2600,7 +2700,7 @@
                         action:function (transition) { play(entry.files,entry.season,entry.episode,transition); }};
                 });
                 var result = {rows:rows,quality:function () { return peak; }};
-                if (uaflix && rows.length) {
+                if (ashdi && rows.length) {
                     result.preview = function (valid,next) {
                         anyAvailable(entries[0].files.slice(0,3),function (entry,checked) {
                             verify(entry,valid,function (file) {
@@ -2618,6 +2718,23 @@
             ukrainianPage(url,function (html) {
                 if (!current()) return;
                 var page = documentFor(html);
+                if (klon) {
+                    var heading = page.querySelector('.info-title__title-h1');
+                    var subtitle = page.querySelector('.info-title__original-name');
+                    var headingParts = heading && /^(.*?)\s*\((\d{4})\)\s*$/.exec(heading.textContent);
+                    var sameTitle = subtitle && original ? normalizedMediaTitle(subtitle.textContent) === normalizedMediaTitle(original) :
+                        headingParts && normalizedMediaTitle(headingParts[1]) === normalizedMediaTitle(title);
+                    var playerPath = series ? 'serial' : 'vod';
+                    var frame = page.querySelector('iframe[data-src^="https://ashdi.vip/'+playerPath+'/"]');
+                    var address = frame && frame.getAttribute('data-src');
+                    var playerUrl = new RegExp('^https://ashdi\\.vip/'+playerPath+'/\\d+/?$','i');
+                    if (!headingParts || headingParts[2] !== year || !sameTitle || !playerUrl.test(address)) {
+                        next(false); return;
+                    }
+                    found = {player:address};
+                    next(true);
+                    return;
+                }
                 if (uaflix) {
                     var date = page.querySelector('.year');
                     var embed = Array.from(page.querySelectorAll('iframe[src]')).map(function (frame) { return frame.getAttribute('src'); });
@@ -2658,7 +2775,9 @@
         anyAvailable(queries,function (term,next) {
             ukrainianPage(origin+'/index.php?do=search&subaction=search&story='+encodeURIComponent(term),function (html) {
                 if (!current()) return;
-                var links = Array.from(documentFor(html).querySelectorAll(uaflix ? 'a.sres-wrap[href]' : 'a[id="short_img"][href]')).map(function (link) {
+                var selector = klon ? 'a[href*="/'+(series ? 'serialy' : 'filmy')+'/"]' :
+                    uaflix ? 'a.sres-wrap[href]' : 'a[id="short_img"][href]';
+                var links = Array.from(documentFor(html).querySelectorAll(selector)).map(function (link) {
                     var href = link.getAttribute('href');
                     if (uaflix) {
                         var heading = link.querySelector('h2');
@@ -2670,7 +2789,9 @@
                     if (href && href[0] === '/' && href[1] !== '/') return origin+href;
                     return href;
                 }).filter(function (href) {
-                    var correctPath = uaflix ? (series ? /^https:\/\/uafix\.net\/serials\/[\w%\-/]+\/$/i : /^https:\/\/uafix\.net\/films\/[\w%\-/]+\/$/i) :
+                    var correctPath = klon ? (series ? /^https:\/\/klonua\.com\/serialy\/\d+-[\w.%\-]+\.html$/i :
+                        /^https:\/\/klonua\.com\/filmy\/\d+-[\w.%\-]+\.html$/i) :
+                        uaflix ? (series ? /^https:\/\/uafix\.net\/serials\/[\w%\-/]+\/$/i : /^https:\/\/uafix\.net\/films\/[\w%\-/]+\/$/i) :
                         /^https:\/\/eneyida\.tv\/\d+-[\w.%\-]+\.html$/i;
                     if (!correctPath.test(href) || seen.has(href)) return false;
                     seen.add(href);
@@ -2745,7 +2866,7 @@
     function availableSource(key,movie,label,current,done,quick,screenOpen,film,previewOnly) {
         if (key === 'z01') { done(z01Source(movie,current)); return; }
         if (key === 'hdhub') { hdHubSource(movie,current,done,film); return; }
-        if (key === 'eneyida' || key === 'uaflix') { ukrainianSource(key,movie,current,done,film); return; }
+        if (key === 'eneyida' || key === 'uaflix' || key === 'klonua') { ukrainianSource(key,movie,current,done,film); return; }
         if (key === 'aniliberty') { aniLibertySource(movie,current,done,film); return; }
         if (key === 'archive') {
             var sample = archiveSample(movie);
@@ -2779,7 +2900,7 @@
         var savedSource = lampa.Storage.get('open4k_default_source', '');
         var pref = savedSource || 'cdnvideohub';
         var sources = names;
-        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','eneyida','uaflix','aniliberty','z01'];
+        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','eneyida','uaflix','klonua','aniliberty','z01'];
         if (!isSeries(movie) || archiveSample(movie)) order.push('archive');
         if (!Object.prototype.hasOwnProperty.call(names,pref)) {
             pref = 'cdnvideohub';
@@ -2874,7 +2995,7 @@
                 checkedMedia:film.checkedMedia,checkingMedia:film.checkingMedia
             } : {requests:new Set()};
             var priority = film ? ['lordfilm','hdhub','cdnvideohub'] : ['lordfilm','cdnvideohub','hdhub'];
-            priority = priority.concat(['uaflix','aniliberty','hdvb','collaps','veoveo','eneyida']);
+            priority = priority.concat(['uaflix','klonua','aniliberty','hdvb','collaps','veoveo','eneyida']);
             if (archiveSample(movie)) priority.push('archive');
             var keys = priority.filter(function (key) {
                 return sourceAvailability[key] !== true && (retry || sourceAvailability[key] === undefined);
@@ -3024,6 +3145,7 @@
         }
         var episodeLaunch = 0;
         function playEpisode(rows,row) {
+            if (source === 'klonua') { row.action(); return; }
             rows = rows.filter(function (item) { return item.season === row.season; });
             if (!/^(lordfilm|cdnvideohub|hdvb|veoveo)$/.test(source)) { playSeason(rows,row); return; }
             var ticket = ++episodeLaunch, revision = seasonRevision, key = source;
