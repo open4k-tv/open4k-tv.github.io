@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('cb88df9f3abef3cfe6efd111e612b858b82c5504d2a4bbae0f5382985ca039d8'));
+}('d9c4427b012885b8d54e05d60f7b15d49ed7243991294fad1d8b340bea69b0bd'));
 
 (function () {
     'use strict';
@@ -117,7 +117,7 @@
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>';
     var names = {collaps:'Collaps',lordfilm:'LordFilm',hdvb:'HDVB',hdhub:'4KHDHub',cdnvideohub:'VideoHUB',veoveo:'VeoVeo',
-        eneyida:'Eneyida',archive:'Internet Archive (тест)',z01:'Z01'};
+        eneyida:'Eneyida',uaflix:'UAFlix',aniliberty:'AniLiberty',archive:'Internet Archive (тест)',z01:'Z01'};
 
     var vixCatalog, vixLoadedAt = 0, vixWaiting = [];
 
@@ -2456,20 +2456,24 @@
             }] : []
         };
     }
-    var eneyidaOrigin = 'https://eneyida.tv';
-    function eneyidaPage(url,done,film) {
+    function ukrainianPage(url,done,film) {
         // The catalogue is public HTML. Use its published Lampa bridge for browser CORS.
         readResponse('https://uakino.ofreshofresh.workers.dev/proxy?url='+encodeURIComponent(url),8000,
-            function (response) { return response.responseText; },done,null,film);
+            function (response) { return response.responseText; },done,null,film,1572864);
     }
-    function eneyidaMediaUrl(value,base) {
+    function normalizedMediaTitle(value) {
+        return String(value || '').toLowerCase().replace(/ё/g,'е')
+            .replace(/[^a-z0-9а-яіїєґ\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g,' ').trim();
+    }
+    function ukrainianMediaUrl(value,base,uaflix) {
         try {
             var url = new URL(value,base);
+            if (uaflix && /^https:\/\/(?:[a-z0-9-]+\.)*(?:ashdi\.vip|zetvideo\.net)\/[^\s<>"'\\]*\.m3u8(?:[?#][^\s<>"'\\]*)?$/i.test(url.href)) return url.href;
             if (/^https:\/\/s\d+\.hdvbua\.pro\/[^\s<>"'\\]*\.m3u8(?:[?#][^\s<>"'\\]*)?$/i.test(url.href)) return url.href;
         } catch (error) {}
         return '';
     }
-    function eneyidaFullHD(url,valid,done,film) {
+    function ukrainianFullHD(url,valid,done,film,uaflix) {
         readResponse(url,6000,function (response) {
             var lines = response.responseText.trim().split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
             if (lines[0] !== '#EXTM3U') return [];
@@ -2479,7 +2483,7 @@
                 if (!/^#EXT-X-STREAM-INF:/.test(line) || /(?:^|,)AUDIO=/.test(line)) return;
                 var size = /\bRESOLUTION=(\d+)x(\d+)/.exec(line), next = lines[index+1];
                 var tier = size && qualityTier(+size[1],+size[2]);
-                var address = tier >= 1080 && next && next[0] !== '#' && eneyidaMediaUrl(next,response.responseURL || url);
+                var address = tier >= 1080 && next && next[0] !== '#' && ukrainianMediaUrl(next,response.responseURL || url,uaflix);
                 if (address) levels.push({url:address,tier:tier});
             });
             return levels.sort(function (a,b) { return b.tier-a.tier; });
@@ -2494,16 +2498,14 @@
             },function () { done(selected); },valid);
         },null,film);
     }
-    function eneyidaSource(movie,current,done,film) {
+    function ukrainianSource(key,movie,current,done,film) {
         var template = document.createElement('template');
         if (!template.content) { done(null); return; }
+        var uaflix = key === 'uaflix', origin = uaflix ? 'https://uafix.net' : 'https://eneyida.tv', sourceName = names[key];
         var title = cardTitle(movie), series = isSeries(movie), peak = 0;
         var original = movie.original_title || movie.original_name || '';
         var year = String(movie.release_date || movie.first_air_date || '').slice(0,4);
         if (!title || !/^\d{4}$/.test(year)) { done(null); return; }
-        function normalize(value) {
-            return String(value || '').toLowerCase().replace(/ё/g,'е').replace(/[^a-z0-9а-яіїєґ]+/g,' ').trim();
-        }
         function documentFor(html) {
             template.innerHTML = html || '';
             return template.content;
@@ -2514,16 +2516,16 @@
         }
         function record(tier) {
             peak = Math.max(peak,tier);
-            qualityCache(movie,'eneyida',qualityLabel(peak)+' · украинская озвучка'+(series ? ' · по проверенной серии' : ''),film);
+            qualityCache(movie,key,qualityLabel(peak)+' · украинская озвучка'+(series ? ' · по проверенной серии' : ''),film);
         }
         var request = 0;
         function verify(entry,valid,done) {
             if (entry.checked && entry.checked.until > Date.now()) { done(entry.checked); return; }
-            eneyidaFullHD(entry.url,valid,function (file) {
+            ukrainianFullHD(entry.url,valid,function (file) {
                 if (!valid()) return;
                 if (file) { file.until = Date.now()+30000; entry.checked = file; }
                 done(file);
-            },film);
+            },film,uaflix);
         }
         function play(entries,season,episode,transition) {
             var ticket = ++request, chosen;
@@ -2536,7 +2538,7 @@
             },function (ok) {
                 if (!ok) {
                     if (transition && transition.failed) transition.failed();
-                    else lampa.Noty.show('Eneyida не отдала Full HD с украинской озвучкой');
+                    else lampa.Noty.show(sourceName+' не отдал Full HD с украинской озвучкой');
                     return;
                 }
                 record(chosen.file.tier);
@@ -2545,7 +2547,7 @@
             },valid);
         }
         function loadPlayer(url,voice) {
-            eneyidaPage(url,function (html) {
+            ukrainianPage(url,function (html) {
                 if (!current()) return;
                 // PlayerJS publishes either an HLS URL or a JSON playlist as a string.
                 var literal = /\bfile\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/.exec(html || '');
@@ -2554,7 +2556,7 @@
                 try { value = literal[1] == null ? literal[2].replace(/\\'/g,"'") : JSON.parse('"'+literal[1]+'"'); }
                 catch (error) { done(null); return; }
                 if (!series) {
-                    var stream = eneyidaMediaUrl(value);
+                    var stream = ukrainianMediaUrl(value,undefined,uaflix);
                     if (!voice || !stream) { done(null); return; }
                     var entry = {url:stream,voice:voice};
                     verify(entry,current,function (file) {
@@ -2573,14 +2575,14 @@
                     if (!Array.isArray(list)) return;
                     list.forEach(function (node) {
                         if (!node || typeof node.title !== 'string') return;
-                        var seasonName = /^(\d+)\s+сезон$/i.exec(node.title.trim());
+                        var seasonName = /^(\d+)\s+сезон$/i.exec(node.title.trim()) || /^сезон\s+(\d+)$/i.exec(node.title.trim());
                         if (Array.isArray(node.folder)) {
                             var dub = seasonName ? track : voiceName(node.title);
                             if (seasonName || dub) collect(node.folder,seasonName ? +seasonName[1] : season,dub);
                             return;
                         }
-                        var episodeName = /^(\d+)\s+сер[іи][яії]/i.exec(node.title.trim());
-                        var number = episodeName && +episodeName[1], media = eneyidaMediaUrl(node.file);
+                        var episodeName = /^(\d+)\s+сер[іи][яії]/i.exec(node.title.trim()) || /^сер[іи][яії]\s+(\d+)/i.exec(node.title.trim());
+                        var number = episodeName && +episodeName[1], media = ukrainianMediaUrl(node.file,undefined,uaflix);
                         if (!season || !number || !track || !media) return;
                         var key = season+':'+number;
                         var entry = episodes.get(key);
@@ -2592,24 +2594,51 @@
                     });
                 }
                 collect(playlist,0,voice);
-                var rows = Array.from(episodes.values()).sort(function (a,b) { return a.season-b.season || a.episode-b.episode; }).map(function (entry) {
+                var entries = Array.from(episodes.values()).sort(function (a,b) { return a.season-b.season || a.episode-b.episode; });
+                var rows = entries.map(function (entry) {
                     return {season:entry.season,episode:entry.episode,title:'Серия '+entry.episode,subtitle:'Украинская озвучка',
                         action:function (transition) { play(entry.files,entry.season,entry.episode,transition); }};
                 });
-                done(rows.length ? {rows:rows,quality:function () { return peak; }} : null);
+                var result = {rows:rows,quality:function () { return peak; }};
+                if (uaflix && rows.length) {
+                    result.preview = function (valid,next) {
+                        anyAvailable(entries[0].files.slice(0,3),function (entry,checked) {
+                            verify(entry,valid,function (file) {
+                                if (file) record(file.tier);
+                                checked(!!file);
+                            });
+                        },next,valid);
+                    };
+                }
+                done(rows.length ? result : null);
             },film);
         }
         var found;
         function match(url,next) {
-            eneyidaPage(url,function (html) {
+            ukrainianPage(url,function (html) {
                 if (!current()) return;
-                var page = documentFor(html), info = page.querySelector('#full_info');
+                var page = documentFor(html);
+                if (uaflix) {
+                    var date = page.querySelector('.year');
+                    var embed = Array.from(page.querySelectorAll('iframe[src]')).map(function (frame) { return frame.getAttribute('src'); });
+                    var meta = page.querySelector('meta[property="og:video:iframe"]');
+                    var metaUrl = meta && /\bsrc=["']([^"']+)["']/.exec(meta.getAttribute('content') || '');
+                    if (metaUrl) embed.push(metaUrl[1]);
+                    var player = embed.find(function (address) {
+                        return /^https:\/\/(?:ashdi\.vip\/(?:serial|vod)|zetvideo\.net\/vod)\/\d+\/?$/i.test(address);
+                    });
+                    if (!date || date.textContent.trim() !== year || !player) { next(false); return; }
+                    found = {player:player,voice:series ? '' : 'Украинская озвучка'};
+                    next(true);
+                    return;
+                }
+                var info = page.querySelector('#full_info');
                 var heading = page.querySelector('#full_header-title h1');
                 var subtitle = page.querySelector('.full_header-subtitle');
                 var date = info && info.querySelector('a[href*="/xfsearch/year/"]');
                 var serial = info && info.querySelector('a[href$="/series/"],a[href$="/cartoon-series/"]');
-                var sameTitle = subtitle && original ? normalize(subtitle.textContent) === normalize(original) :
-                    heading && normalize(heading.textContent) === normalize(title);
+                var sameTitle = subtitle && original ? normalizedMediaTitle(subtitle.textContent) === normalizedMediaTitle(original) :
+                    heading && normalizedMediaTitle(heading.textContent) === normalizedMediaTitle(title);
                 if (!sameTitle || !date || date.textContent.trim() !== year || !!serial !== series) { next(false); return; }
                 var players = Array.from(page.querySelectorAll('#tabs_box iframe[src]'));
                 var player = players.map(function (frame) { return frame.getAttribute('src'); }).find(function (src) {
@@ -2627,14 +2656,23 @@
         var queries = Array.from(new Set([original,title].filter(Boolean)));
         var seen = new Set();
         anyAvailable(queries,function (term,next) {
-            eneyidaPage(eneyidaOrigin+'/index.php?do=search&subaction=search&story='+encodeURIComponent(term),function (html) {
+            ukrainianPage(origin+'/index.php?do=search&subaction=search&story='+encodeURIComponent(term),function (html) {
                 if (!current()) return;
-                var links = Array.from(documentFor(html).querySelectorAll('a[id="short_img"][href]')).map(function (link) {
+                var links = Array.from(documentFor(html).querySelectorAll(uaflix ? 'a.sres-wrap[href]' : 'a[id="short_img"][href]')).map(function (link) {
                     var href = link.getAttribute('href');
-                    if (/^\/\d+-/.test(href)) return eneyidaOrigin+href;
+                    if (uaflix) {
+                        var heading = link.querySelector('h2');
+                        var names = [title,original].filter(Boolean).map(normalizedMediaTitle);
+                        if (!heading || !heading.textContent.split(/\s+\/\s+/).some(function (name) {
+                            return names.indexOf(normalizedMediaTitle(name)) >= 0;
+                        })) return '';
+                    }
+                    if (href && href[0] === '/' && href[1] !== '/') return origin+href;
                     return href;
                 }).filter(function (href) {
-                    if (!/^https:\/\/eneyida\.tv\/\d+-[\w.%\-]+\.html$/i.test(href) || seen.has(href)) return false;
+                    var correctPath = uaflix ? (series ? /^https:\/\/uafix\.net\/serials\/[\w%\-/]+\/$/i : /^https:\/\/uafix\.net\/films\/[\w%\-/]+\/$/i) :
+                        /^https:\/\/eneyida\.tv\/\d+-[\w.%\-]+\.html$/i;
+                    if (!correctPath.test(href) || seen.has(href)) return false;
                     seen.add(href);
                     return true;
                 }).slice(0,5);
@@ -2645,10 +2683,69 @@
             else done(null);
         },current);
     }
+    function aniLibertySource(movie,current,done,film) {
+        var genres = [].concat(movie.genre_ids || [],movie.genres || []);
+        if (movie.original_language !== 'ja' || !genres.some(function (genre) {
+            return +(genre && genre.id || genre) === 16;
+        })) { done(null); return; }
+        var series = isSeries(movie), title = cardTitle(movie);
+        var year = String(movie.release_date || movie.first_air_date || '').slice(0,4);
+        var names = Array.from(new Set([title,movie.original_title || movie.original_name].filter(Boolean)));
+        if (!names.length || !/^\d{4}$/.test(year)) { done(null); return; }
+        var api = 'https://aniliberty.top/api/v1/', release;
+        function read(path,accept) {
+            readResponse(api+path,5000,function (response) { return JSON.parse(response.responseText); },function (data) {
+                if (current()) accept(data);
+            },null,film,1048576);
+        }
+        var titles = names.map(normalizedMediaTitle);
+        function matches(item) {
+            if (!item || !/^[1-9]\d{0,8}$/.test(item.id) || String(item.year) !== year || !item.name || !item.type) return false;
+            if (series ? !/^(TV|ONA|OVA)$/.test(item.type.value) : item.type.value !== 'MOVIE') return false;
+            return [item.name.main,item.name.english,item.name.alternative].some(function (name) {
+                return name && titles.indexOf(normalizedMediaTitle(name)) >= 0;
+            });
+        }
+        function mediaUrl(url) {
+            return typeof url === 'string' &&
+                /^https:\/\/(?:[a-z0-9-]+\.)*(?:libria\.fun|aniliberty\.top|anilibria\.top)\/[a-z0-9_./%-]+\.m3u8(?:\?[^\s<>"'\\#]*)?$/i.test(url);
+        }
+        anyAvailable(names,function (name,next) {
+            read('app/search/releases?query='+encodeURIComponent(name),function (result) {
+                var hits = Array.isArray(result) ? result.filter(matches) : [];
+                if (hits.length === 1) release = hits[0];
+                next(!!release);
+            });
+        },function (ok) {
+            if (!ok) { done(null); return; }
+            read('anime/releases/'+release.id,function (data) {
+                if (!matches(data) || String(data.id) !== String(release.id) || !Array.isArray(data.episodes)) { done(null); return; }
+                var entries = data.episodes.filter(function (episode) {
+                    return episode && /^[1-9]\d{0,3}$/.test(episode.ordinal) && mediaUrl(episode.hls_1080);
+                }).sort(function (a,b) { return +a.ordinal-b.ordinal; });
+                if (!entries.length || !series && entries.length !== 1) { done(null); return; }
+                checkPlaylist(entries[0].hls_1080,function (available) {
+                    if (!available) { done(null); return; }
+                    var rows = entries.map(function (entry) {
+                        var number = +entry.ordinal;
+                        var caption = series ? 'Серия '+number : 'Русская озвучка';
+                        return {id:entry.hls_1080,season:series ? 1 : undefined,episode:series ? number : undefined,
+                            title:caption,subtitle:'1080p · русская озвучка',tier:1080,action:function (transition) {
+                                if (!current()) return;
+                                startWatching({title:title+' · '+caption,url:entry.hls_1080,launch_player:'lampa'},
+                                    movie,series ? 1 : undefined,series ? number : undefined,transition);
+                            }};
+                    });
+                    done({rows:rows,quality:function () { return 1080; }});
+                },current,0,null,film);
+            });
+        },current);
+    }
     function availableSource(key,movie,label,current,done,quick,screenOpen,film,previewOnly) {
         if (key === 'z01') { done(z01Source(movie,current)); return; }
         if (key === 'hdhub') { hdHubSource(movie,current,done,film); return; }
-        if (key === 'eneyida') { eneyidaSource(movie,current,done,film); return; }
+        if (key === 'eneyida' || key === 'uaflix') { ukrainianSource(key,movie,current,done,film); return; }
+        if (key === 'aniliberty') { aniLibertySource(movie,current,done,film); return; }
         if (key === 'archive') {
             var sample = archiveSample(movie);
             if (sample) archiveSource(movie,sample,current,function (result) {
@@ -2681,7 +2778,7 @@
         var savedSource = lampa.Storage.get('open4k_default_source', '');
         var pref = savedSource || 'cdnvideohub';
         var sources = names;
-        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','eneyida','z01'];
+        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','eneyida','uaflix','aniliberty','z01'];
         if (!isSeries(movie) || archiveSample(movie)) order.push('archive');
         if (!Object.prototype.hasOwnProperty.call(names,pref)) {
             pref = 'cdnvideohub';
