@@ -100,7 +100,7 @@
             finish();
         }
     }
-}('b45e3520914e140c774bbbf1e15388b0bdeff0a495a7e8b2df5682b28893937e'));
+}('53af374edccd6fa90c78a3d23955cd7329331132944eee88d463abe23bca9abc'));
 
 (function () {
     'use strict';
@@ -2709,6 +2709,37 @@
         frame.src = url.href;
         timer = window.setTimeout(poll,2000);
     }
+    function openExternalFrame(url,title) {
+        var frame = document.createElement('iframe');
+        frame.title = title;
+        frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation');
+        frame.setAttribute('allow','autoplay; fullscreen');
+        frame.setAttribute('allowfullscreen','');
+        frame.style.cssText = 'display:block;width:100%;height:72vh;border:0;background:#000';
+        function close() {
+            frame.removeAttribute('src');
+            lampa.Modal.close();
+            lampa.Controller.toggle('content');
+        }
+        lampa.Modal.open({title:title,html:window.$(frame),size:'full',mask:false,onBack:close,
+            buttons:[{name:'Закрыть',onSelect:close}]});
+        frame.src = url;
+    }
+    function exfsPage(movie) {
+        var tmdb = movie.tmdb_id || ((!movie.source || movie.source === 'tmdb') && movie.id);
+        var kp = movie.kinopoisk_id || movie.kp_id;
+        if (!isSeries(movie) && (String(tmdb) === '969681' || String(kp) === '5494049'))
+            return 'https://ex-fs.net/film/129090-chelovek-pauk-novyy-den-2026-bd-hd.html';
+    }
+    function exfsSource(movie,current,done) {
+        var page = exfsPage(movie);
+        if (!page) { done(null); return; }
+        if (!lampa.Modal || !lampa.Modal.open) { done(null,'Эта версия Lampa не поддерживает встроенную страницу EX-FS.'); return; }
+        done({quality:function () { return 0; },checkOnSelection:true,rows:[{title:'Открыть страницу EX-FS',
+            subtitle:'Под видео выберите вкладку «Плеер 4K»',action:function () {
+                if (current()) openExternalFrame(page,'EX-FS · '+cardTitle(movie));
+            }}]});
+    }
     function kinoBdSource(movie,current,done,scope) {
         var origin = 'https://kinobd.net', query = catalogQuery(movie);
         if (!lampa.Modal || !lampa.Modal.open) { done(null,'Эта версия Lampa не поддерживает встроенный плеер KinoBD.'); return; }
@@ -2733,23 +2764,6 @@
             return /^\d{4}$/.test(query.year) && String(row.year) === query.year &&
                 [row.name_russian,row.name_original].some(function (name) { return name && titles.indexOf(normalizedMediaTitle(name)) >= 0; });
         }
-        function open(url) {
-            if (!current()) return;
-            var frame = document.createElement('iframe');
-            frame.title = 'KinoBD · '+query.title;
-            frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation');
-            frame.setAttribute('allow','autoplay; fullscreen');
-            frame.setAttribute('allowfullscreen','');
-            frame.style.cssText = 'display:block;width:100%;height:72vh;border:0;background:#000';
-            function close() {
-                frame.removeAttribute('src');
-                lampa.Modal.close();
-                lampa.Controller.toggle('content');
-            }
-            lampa.Modal.open({title:frame.title,html:window.$(frame),size:'full',mask:false,onBack:close,
-                buttons:[{name:'Закрыть',onSelect:close}]});
-            frame.src = url;
-        }
         var seen = new Set(), matchedWithoutPlayer = false;
         function search() {
             var attempt = searches.shift();
@@ -2772,7 +2786,7 @@
                 if (players.length === 1) {
                     done({quality:function () { return 0; },checkOnSelection:true,rows:[{title:'Открыть плеер KinoBD',
                         subtitle:isSeries(movie) ? 'Выбор серии и озвучки в плеере' : 'Выбор озвучки в плеере',
-                        action:function () { open(players[0]); }}]});
+                        action:function () { if (current()) openExternalFrame(players[0],'KinoBD · '+query.title); }}]});
                     return;
                 }
                 if (players.length > 1) { done(null,'KinoBD вернул несколько совпадений для этой карточки.'); return; }
@@ -3077,6 +3091,7 @@
     }
     function availableSource(key,movie,label,current,done,quick,screenOpen,film,previewOnly,routeCard) {
         if (key === 'z01') { done(z01Source(movie,current)); return; }
+        if (key === 'exfs') { exfsSource(movie,current,done); return; }
         if (key === 'kinobd') { kinoBdSource(movie,current,done,routeCard || film); return; }
         if (key === 'hdhub') { hdHubSource(movie,current,done,film); return; }
         if (key === 'eneyida' || key === 'uaflix' || key === 'klonua') { ukrainianSource(key,movie,current,done,film); return; }
@@ -3117,8 +3132,10 @@
         var query = title, alive = true, last;
         var savedSource = lampa.Storage.get('open4k_default_source', '');
         var pref = savedSource || 'cdnvideohub';
-        var sources = names;
-        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','eneyida','uaflix','klonua','aniliberty','z01'].concat(trialSources);
+        var exfs = exfsPage(movie);
+        var sources = exfs ? Object.assign({exfs:'EX-FS (тест)'},names) : names;
+        var trials = exfs ? trialSources.concat('exfs') : trialSources;
+        var order = ['cdnvideohub','collaps','lordfilm','hdvb','veoveo','hdhub','eneyida','uaflix','klonua','aniliberty','z01'].concat(trials);
         if (!isSeries(movie) || archiveSample(movie)) order.push('archive');
         if (!Object.prototype.hasOwnProperty.call(names,pref)) {
             pref = 'cdnvideohub';
@@ -3184,7 +3201,8 @@
         function qualityStatus(key) {
             var found = verified[key], tier = found && found.quality();
             if (key === 'z01') return 'Открывает каталог Z01';
-            if (trialSources.indexOf(key) >= 0 && !checked[key] && !(source === key && inFlight)) return 'Пробный источник · открыть для проверки';
+            if (key === 'exfs') return 'Выбор плеера и озвучки на странице EX-FS';
+            if (trials.indexOf(key) >= 0 && !checked[key] && !(source === key && inFlight)) return 'Пробный источник · открыть для проверки';
             var cached = qualityCache(movie,key,undefined,film);
             if (cached) return cached;
             if (checked[key] === 'temporary') return 'Источник временно не отвечает · повторить';
@@ -3300,7 +3318,7 @@
         function drawSourceMenu() {
             sourceLabels = Object.create(null);
             var choices = order.map(function (key) {
-                var trial = trialSources.indexOf(key) >= 0;
+                var trial = trials.indexOf(key) >= 0;
                 return {title:sources[key],subtitle:qualityStatus(key),key:key,hide:!trial && sourceAvailability[key] !== true,
                     selected:key === (menuFocus || source),
                     onDraw:function (item) { sourceLabels[key] = item.find('.selectbox-item__subtitle'); refreshSourceLabel(key); }};
